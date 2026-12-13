@@ -875,6 +875,16 @@ ShapeCache::ShapeCache()
     camera_frame = make_batch(
         GPU_batch_create_ex(GPU_PRIM_LINES, vbo_from_vector(verts), nullptr, GPU_BATCH_OWNS_VBO));
   }
+  /* Orthographic camera frame, extruded along the viewing direction. */
+  {
+    Vector<Vertex> verts;
+    for (int i : bone_box_wire_lines) {
+      const auto &v = bone_box_verts[i];
+      verts.append({{v[2], v[0], v[1]}, VCLASS_NONE});
+    }
+    camera_ortho_box = make_batch(
+        GPU_batch_create_ex(GPU_PRIM_LINES, vbo_from_vector(verts), nullptr, GPU_BATCH_OWNS_VBO));
+  }
   /* camera tria */
   {
     const Vector<float2> triangle = {{-1.0f, 1.0f}, {1.0f, 1.0f}, {0.0f, 0.0f}};

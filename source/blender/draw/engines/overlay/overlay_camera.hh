@@ -78,6 +78,7 @@ class Cameras : Overlay {
     const SelectionType selection_type_;
     CameraInstanceBuf distances_buf = {selection_type_, "camera_distances_buf"};
     CameraInstanceBuf frame_buf = {selection_type_, "camera_frame_buf"};
+    CameraInstanceBuf ortho_box_buf = {selection_type_, "camera_ortho_box_buf"};
     CameraInstanceBuf tria_buf = {selection_type_, "camera_tria_buf"};
     CameraInstanceBuf tria_wire_buf = {selection_type_, "camera_tria_wire_buf"};
     CameraInstanceBuf volume_buf = {selection_type_, "camera_volume_buf"};
@@ -111,6 +112,7 @@ class Cameras : Overlay {
     if (extras_enabled_ || motion_tracking_enabled_) {
       call_buffers_.distances_buf.clear();
       call_buffers_.frame_buf.clear();
+      call_buffers_.ortho_box_buf.clear();
       call_buffers_.tria_buf.clear();
       call_buffers_.tria_wire_buf.clear();
       call_buffers_.volume_buf.clear();
@@ -200,6 +202,7 @@ class Cameras : Overlay {
       sub_pass.shader_set(res.shaders->extra_shape.get());
       call_buffers_.distances_buf.end_sync(sub_pass, res.shapes.camera_distances.get());
       call_buffers_.frame_buf.end_sync(sub_pass, res.shapes.camera_frame.get());
+      call_buffers_.ortho_box_buf.end_sync(sub_pass, res.shapes.camera_ortho_box.get());
       call_buffers_.tria_buf.end_sync(sub_pass, res.shapes.camera_tria.get());
       call_buffers_.tria_wire_buf.end_sync(sub_pass, res.shapes.camera_tria_wire.get());
       call_buffers_.sphere_solid_buf.end_sync(sub_pass, res.shapes.sphere_low_detail.get());
@@ -372,6 +375,20 @@ class Cameras : Overlay {
       if (is_stereo3d_display_extra) {
         sync_stereoscopy_extra(
             *DEG_get_bmain(state.depsgraph), data, select_id, scene, v3d, res, ob);
+      }
+      else if (cam.type == CAM_ORTHO) {
+        /* Keep the original frame at data.depth (and thus its alignment with the
+         * native scale gizmo). At the camera origin plane, use the same rectangle
+         * rather than converging all four edges onto a point. */
+        const float frame_dist = std::abs(data.depth);
+        float4x4 box_mat = mat;
+        box_mat.location() += mat.x_axis() * (center.x * frame_dist) +
+                              mat.y_axis() * (center.y * frame_dist);
+        box_mat.x_axis() *= corner.x * frame_dist;
+        box_mat.y_axis() *= corner.y * frame_dist;
+        box_mat.z_axis() *= data.depth;
+        CameraInstanceData box_data(box_mat, data.color_);
+        call_buffers_.ortho_box_buf.append(box_data, select_id);
       }
       else {
         call_buffers_.frame_buf.append(data, select_id);
