@@ -16,6 +16,7 @@
 
 #include "BKE_camera.h"
 #include "BKE_camera_cylindrical_guide.hh"
+#include "BKE_camera_fisheye_guide.hh"
 #include "BKE_context.hh"
 #include "BKE_layer.hh"
 #include "BKE_lib_id.hh"
@@ -82,13 +83,20 @@ static void cubemap_size_draw_select(const bContext *C, wmGizmo *gz, int select_
   };
   const Camera *cam = static_cast<const CameraGuideGizmo *>(gz)->camera;
   if (cam) {
-    const camera::CylindricalGuide guide(*cam);
-    const float3 eye = guide.local_eye(
+    const float3 eye = camera::CylindricalGuide::local_eye(
         transform, rv3d->is_persp, float3(rv3d->viewinv[3]), float3(rv3d->viewinv[2]));
-    guide.outline(eye, rv3d->is_persp, [&](float3 a, float3 b) {
+    auto append = [&](float3 a, float3 b) {
       lines.append(math::transform_point(transform, a));
       lines.append(math::transform_point(transform, b));
-    });
+    };
+    if (camera::FisheyeGuide::supports(*cam)) {
+      const camera::FisheyeGuide guide(*cam, *CTX_data_scene(C));
+      guide.outline(eye, rv3d->is_persp, append);
+    }
+    else {
+      const camera::CylindricalGuide guide(*cam);
+      guide.outline(eye, rv3d->is_persp, append);
+    }
   }
   else {
     auto face_point = [](float u, float v) {
@@ -152,6 +160,9 @@ static void cubemap_size_draw_select(const bContext *C, wmGizmo *gz, int select_
     }
   }
 
+  if (lines.is_empty()) {
+    return;
+  }
   GPU_select_load_id(select_id);
   const uint pos = GPU_vertformat_attr_add(
       immVertexFormat(), "pos", gpu::VertAttrType::SFLOAT_32_32_32);
@@ -441,22 +452,24 @@ static void WIDGETGROUP_camera_refresh(const bContext *C, wmGizmoGroup *gzgroup)
                                       ca->panorama_type == CAM_PANORAMA_EQUIANGULAR_CUBEMAP_FACE;
   const bool is_cylindrical = ca->type == CAM_PANO &&
                               ca->panorama_type == CAM_PANORAMA_CENTRAL_CYLINDRICAL;
+  const bool is_fisheye = camera::FisheyeGuide::supports(*ca);
   wmGizmo *radius = cagzgroup->cubemap_radius;
   const RegionView3D *rv3d = CTX_wm_region_view3d(C);
   const bool is_camera_view = v3d->camera == ob && rv3d && rv3d->persp == RV3D_CAMOB;
   const bool has_stereo_overlay = v3d->camera == ob && (scene->r.scemode & R_MULTIVIEW) &&
                                   v3d->stereo3d_flag;
-  const bool show_radius = (is_equiangular_cubemap || is_cylindrical) && !is_camera_view && !has_stereo_overlay &&
+  const bool show_radius = (is_equiangular_cubemap || is_cylindrical || is_fisheye) &&
+                           !is_camera_view && !has_stereo_overlay &&
                            !(v3d->flag2 & V3D_HIDE_OVERLAYS) &&
                            !(v3d->overlay.flag & V3D_OVERLAY_HIDE_OBJECT_XTRAS) &&
                            (v3d->gizmo_show_camera & V3D_GIZMO_SHOW_CAMERA_LENS);
   WM_gizmo_set_flag(radius, WM_GIZMO_HIDDEN, !show_radius);
-  if (is_equiangular_cubemap || is_cylindrical) {
+  if (is_equiangular_cubemap || is_cylindrical || is_fisheye) {
     /* The wire handle scales the guide without changing the projection. */
     WM_gizmo_set_flag(cagzgroup->focal_len, WM_GIZMO_HIDDEN, true);
     WM_gizmo_set_flag(cagzgroup->ortho_scale, WM_GIZMO_HIDDEN, true);
     if (show_radius && !is_modal) {
-      static_cast<CameraGuideGizmo *>(radius)->camera = is_cylindrical ? ca : nullptr;
+      static_cast<CameraGuideGizmo *>(radius)->camera = is_equiangular_cubemap ? nullptr : ca;
       copy_m4_m4(radius->matrix_basis, ob_mat.ptr());
       normalize_m4(radius->matrix_basis);
       WM_gizmo_target_property_def_rna(radius, "radius", &camera_ptr, "display_size", -1);
