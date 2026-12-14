@@ -9,6 +9,7 @@
 #pragma once
 
 #include "BKE_camera.h"
+#include "BKE_camera_cylindrical_guide.hh"
 #include "BKE_image_gpu.hh"
 #include "BKE_tracking.hh"
 #include "BLI_math_color_c.hh"
@@ -86,6 +87,7 @@ class Cameras : Overlay {
     CameraInstanceBuf volume_wire_buf = {selection_type_, "camera_volume_wire_buf"};
     CameraInstanceBuf sphere_solid_buf = {selection_type_, "camera_sphere_solid_buf"};
     LinePrimitiveBuf stereo_connect_lines = {selection_type_, "camera_dashed_lines_buf"};
+    CameraInstanceBuf cylindrical_lines = {selection_type_, "camera_cylindrical_lines"};
     LinePrimitiveBuf tracking_path = {selection_type_, "camera_tracking_path_buf"};
     Empties::CallBuffers empties{selection_type_};
   } call_buffers_;
@@ -122,6 +124,7 @@ class Cameras : Overlay {
       call_buffers_.sphere_solid_buf.clear();
       call_buffers_.stereo_connect_lines.clear();
       call_buffers_.tracking_path.clear();
+      call_buffers_.cylindrical_lines.clear();
       Empties::begin_sync(call_buffers_.empties);
     }
 
@@ -205,6 +208,7 @@ class Cameras : Overlay {
       call_buffers_.distances_buf.end_sync(sub_pass, res.shapes.camera_distances.get());
       call_buffers_.frame_buf.end_sync(sub_pass, res.shapes.camera_frame.get());
       call_buffers_.ortho_box_buf.end_sync(sub_pass, res.shapes.camera_ortho_box.get());
+      call_buffers_.cylindrical_lines.end_sync(sub_pass, res.shapes.ground_line.get());
       call_buffers_.equiangular_cubemap_buf.end_sync(sub_pass,
                                                     res.shapes.camera_equiangular_cubemap.get());
       call_buffers_.tria_buf.end_sync(sub_pass, res.shapes.camera_tria.get());
@@ -318,6 +322,10 @@ class Cameras : Overlay {
                                            cam.type == CAM_PANO &&
                                            cam.panorama_type == CAM_PANORAMA_EQUIANGULAR_CUBEMAP_FACE;
 
+    const bool show_cylindrical = !is_camera_view && !is_stereo3d_display_extra &&
+                                  cam.type == CAM_PANO &&
+                                  cam.panorama_type == CAM_PANORAMA_CENTRAL_CYLINDRICAL;
+
     float3 scale = math::to_scale(ob->object_to_world());
     /* BKE_camera_multiview_model_matrix already accounts for scale, don't do it here. */
     if (is_selection_camera_stereo) {
@@ -404,6 +412,44 @@ class Cameras : Overlay {
         call_buffers_.equiangular_cubemap_buf.append(CameraInstanceData(face_mat, data.color_),
                                                     select_id);
       }
+      else if (show_cylindrical) {
+        const camera::CylindricalGuide guide(cam);
+        const bool interactive = ob_ref.is_active(state.object_active) && !is_select &&
+                                 !(v3d->gizmo_flag & (V3D_GIZMO_HIDE | V3D_GIZMO_HIDE_CONTEXT)) &&
+                                 (v3d->gizmo_show_camera & V3D_GIZMO_SHOW_CAMERA_LENS);
+        const float4 wire_color(data.color_.xyz(), 1.0f);
+        float4 guide_color = wire_color;
+        if (interactive) {
+          ui::theme::get_color_3fv(TH_GIZMO_PRIMARY, &guide_color.x);
+        }
+        auto append = [&](const float3 &a, const float3 &b, const float4 &color) {
+          /* Keep the unit Z segment of the shared ground glyph, collapsing its XY marker. */
+          float4x4 segment = float4x4::zero();
+          segment.location() = math::transform_point(mat, a);
+          segment.z_axis() = math::transform_direction(mat, b - a);
+          call_buffers_.cylindrical_lines.append(CameraInstanceData(segment, color), select_id);
+        };
+        const float3 eye = guide.local_eye(
+            mat, rv3d->is_persp, float3(rv3d->viewinv[3]), float3(rv3d->viewinv[2]));
+        guide.outline(eye, rv3d->is_persp, [&](float3 a, float3 b) {
+          append(a, b, guide_color);
+        });
+        if (guide.full()) {
+          append(guide.point(guide.start, guide.bottom),
+                 guide.point(guide.start, guide.top), wire_color);
+        }
+        else {
+          append(float3(0), guide.point(guide.start, 0.5f * (guide.bottom + guide.top)), wire_color);
+          append(float3(0), guide.point(guide.end, 0.5f * (guide.bottom + guide.top)), wire_color);
+        }
+        const float3 up = guide.point(guide.mid_angle(), guide.top);
+        const float3 left = guide.point(guide.mid_angle() - 0.08f, guide.top - cam.drawsize * 0.17f);
+        const float3 right = guide.point(guide.mid_angle() + 0.08f, guide.top - cam.drawsize * 0.17f);
+        const float3 tip = up - float3(0, cam.drawsize * 0.04f, 0);
+        append(left, right, wire_color);
+        append(right, tip, wire_color);
+        append(tip, left, wire_color);
+      }
       else if (cam.type == CAM_ORTHO) {
         /* Keep the original frame at data.depth (and thus its alignment with the
          * native scale gizmo). At the camera origin plane, use the same rectangle
@@ -423,7 +469,7 @@ class Cameras : Overlay {
       }
     }
 
-    if (!is_camera_view) {
+    if (!is_camera_view && !show_cylindrical) {
       /* Attach the native up marker to the midpoint of the top edge. */
       if (show_equiangular_cubemap) {
         data.depth = -cam.drawsize * float(M_SQRT1_2);
