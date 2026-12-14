@@ -212,6 +212,7 @@ void VIEW3D_GGT_light_point(wmGizmoGroupType *gzgt);
 void VIEW3D_GGT_light_area(wmGizmoGroupType *gzgt);
 void VIEW3D_GGT_light_target(wmGizmoGroupType *gzgt);
 void VIEW3D_GGT_camera(wmGizmoGroupType *gzgt);
+void VIEW3D_GT_cubemap_display_size(wmGizmoType *gzt);
 void VIEW3D_GGT_camera_view(wmGizmoGroupType *gzgt);
 void VIEW3D_GGT_force_field(wmGizmoGroupType *gzgt);
 void VIEW3D_GGT_empty_image(wmGizmoGroupType *gzgt);

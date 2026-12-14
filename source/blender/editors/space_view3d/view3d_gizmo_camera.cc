@@ -12,8 +12,12 @@
 #include "BLI_math_vector_c.hh"
 #include "BLI_rect.hh"
 #include "BLI_utildefines.hh"
+#include "BLI_vector.hh"
 
 #include "BKE_camera.h"
+#include "BKE_camera_cylindrical_guide.hh"
+#include "BKE_camera_fisheye_guide.hh"
+#include "BKE_camera_mirrorball_guide.hh"
 #include "BKE_context.hh"
 #include "BKE_layer.hh"
 #include "BKE_lib_id.hh"
@@ -23,6 +27,11 @@
 
 #include "ED_gizmo_library.hh"
 #include "ED_screen.hh"
+#include "ED_view3d.hh"
+
+#include "GPU_immediate.hh"
+#include "GPU_select.hh"
+#include "GPU_state.hh"
 
 #include "UI_resources.hh"
 
@@ -32,6 +41,7 @@
 
 #include "WM_message.hh"
 #include "WM_types.hh"
+#include "WM_api.hh"
 
 #include "DEG_depsgraph.hh"
 
@@ -43,10 +53,209 @@ namespace blender {
 /** \name Camera Gizmos
  * \{ */
 
+struct CameraGuideGizmo : wmGizmo {
+  Camera *camera;
+};
+
+struct CubemapSizeDrag {
+  float2 start_mouse;
+  float2 pixels_to_radius;
+  float start_radius;
+};
+
+static void cubemap_size_draw(const bContext * /*C*/, wmGizmo * /*gz*/)
+{
+  /* The overlay draws the visible wires. The gizmo only supplies their picking and drag behavior. */
+}
+
+static void cubemap_size_draw_select(const bContext *C, wmGizmo *gz, int select_id)
+{
+  const RegionView3D *rv3d = CTX_wm_region_view3d(C);
+  wmGizmoProperty *prop = WM_gizmo_target_property_find(gz, "radius");
+  if (!rv3d || !WM_gizmo_target_property_is_valid(prop)) {
+    return;
+  }
+  const float radius = WM_gizmo_target_property_float_get(gz, prop);
+  const float4x4 transform(gz->matrix_basis);
+  Vector<float3> lines;
+  auto add_line = [&](const float3 a, const float3 b) {
+    lines.append(math::transform_point(transform, a * radius));
+    lines.append(math::transform_point(transform, b * radius));
+  };
+  const Camera *cam = static_cast<const CameraGuideGizmo *>(gz)->camera;
+  if (cam && camera::MirrorBallGuide::supports(*cam)) {
+    const camera::MirrorBallGuide guide(transform, float4x4(rv3d->viewinv), radius);
+    guide.outline([&](float3 a, float3 b) {
+      lines.append(a);
+      lines.append(b);
+    });
+  }
+  else if (cam) {
+    const float3 eye = camera::CylindricalGuide::local_eye(
+        transform, rv3d->is_persp, float3(rv3d->viewinv[3]), float3(rv3d->viewinv[2]));
+    auto append = [&](float3 a, float3 b) {
+      lines.append(math::transform_point(transform, a));
+      lines.append(math::transform_point(transform, b));
+    };
+    if (camera::FisheyeGuide::supports(*cam)) {
+      const camera::FisheyeGuide guide(*cam, *CTX_data_scene(C));
+      guide.outline(eye, rv3d->is_persp, append);
+    }
+    else {
+      const camera::CylindricalGuide guide(*cam);
+      guide.outline(eye, rv3d->is_persp, append);
+    }
+  }
+  else {
+    auto face_point = [](float u, float v) {
+      return math::normalize(float3(std::tan(u * float(M_PI_4)),
+                                    std::tan(v * float(M_PI_4)),
+                                    -1.0f));
+    };
+    /* Match the border drawn by the camera overlay (no hits in the blank interior). */
+    for (const float edge : {-1.0f, 1.0f}) {
+      for (const int i : IndexRange(24)) {
+        const float a = -1.0f + 2.0f * float(i) / 24;
+        const float b = -1.0f + 2.0f * float(i + 1) / 24;
+        add_line(face_point(a, edge), face_point(b, edge));
+        add_line(face_point(edge, a), face_point(edge, b));
+      }
+    }
+
+    /* Intersect the apparent tangent circle with the four face planes, as in the overlay shader. */
+    const float3x3 local_to_world(transform.view<3, 3>());
+    if (std::abs(math::determinant(local_to_world)) > 1e-12f) {
+      const float3 to_eye = rv3d->is_persp ? float3(rv3d->viewinv[3]) - transform.location() :
+                                           float3(rv3d->viewinv[2]);
+      const float3 eye = math::invert(local_to_world) * to_eye;
+      const float distance = math::length(eye);
+      if (distance > (rv3d->is_persp ? radius : 0.0f)) {
+        const float3 n = eye / distance;
+        const float h = rv3d->is_persp ? radius / distance : 0.0f;
+        const float3 axis = std::abs(n.z) < 0.9f ? float3(0, 0, 1) : float3(0, 1, 0);
+        const float3 u = math::normalize(math::cross(n, axis)) * std::sqrt(1.0f - h * h);
+        const float3 v = math::cross(n, u);
+        const float3 center = n * h;
+        auto circle_point = [&](int i) {
+          const float angle = float(2.0 * M_PI) * float(i) / 128;
+          return center + std::cos(angle) * u + std::sin(angle) * v;
+        };
+        for (const int i : IndexRange(128)) {
+          const float3 a = circle_point(i);
+          const float3 b = circle_point(i + 1);
+          const float4 da = float4(a.x, -a.x, a.y, -a.y) + a.z;
+          const float4 db = float4(b.x, -b.x, b.y, -b.y) + b.z;
+          float first = 0.0f, last = 1.0f;
+          for (const int plane : IndexRange(4)) {
+            if ((da[plane] > 0.0f && db[plane] > 0.0f) ||
+                (std::abs(da[plane]) < 1e-6f && std::abs(db[plane]) < 1e-6f))
+            {
+              last = 0.0f;
+              break;
+            }
+            if (da[plane] > 0.0f) {
+              first = std::max(first, da[plane] / (da[plane] - db[plane]));
+            }
+            else if (db[plane] > 0.0f) {
+              last = std::min(last, da[plane] / (da[plane] - db[plane]));
+            }
+          }
+          if (first < last) {
+            add_line(math::interpolate(a, b, first), math::interpolate(a, b, last));
+          }
+        }
+      }
+    }
+  }
+
+  if (lines.is_empty()) {
+    return;
+  }
+  GPU_select_load_id(select_id);
+  const uint pos = GPU_vertformat_attr_add(
+      immVertexFormat(), "pos", gpu::VertAttrType::SFLOAT_32_32_32);
+  immBindBuiltinProgram(GPU_SHADER_3D_POLYLINE_UNIFORM_COLOR);
+  float viewport[4];
+  GPU_viewport_size_get_f(viewport);
+  immUniform2fv("viewportSize", &viewport[2]);
+  immUniform1f("lineWidth", 7.0f);
+  immUniformColor4f(1.0f, 1.0f, 1.0f, 1.0f);
+  immBegin(GPU_PRIM_LINES, lines.size());
+  for (const float3 &point : lines) {
+    immVertex3fv(pos, point);
+  }
+  immEnd();
+  immUnbindProgram();
+}
+
+static wmOperatorStatus cubemap_size_invoke(bContext *C, wmGizmo *gz, const wmEvent *event)
+{
+  wmGizmoProperty *prop = WM_gizmo_target_property_find(gz, "radius");
+  float2 center;
+  if (!WM_gizmo_target_property_is_valid(prop) ||
+      ED_view3d_project_float_global(CTX_wm_region(C), gz->matrix_basis[3], center, V3D_PROJ_TEST_NOP) !=
+          V3D_PROJ_RET_OK)
+  {
+    return OPERATOR_CANCELLED;
+  }
+  auto *drag = MEM_new_zeroed<CubemapSizeDrag>(__func__);
+  drag->start_mouse = float2(float(event->mval[0]), float(event->mval[1]));
+  drag->start_radius = WM_gizmo_target_property_float_get(gz, prop);
+  const float2 radial = drag->start_mouse - center;
+  const float dist_sq = math::length_squared(radial);
+  drag->pixels_to_radius = dist_sq >= 64.0f ? radial * (drag->start_radius / dist_sq) :
+                                             float2(0.0f, drag->start_radius / 80.0f);
+  gz->interaction_data = drag;
+  return OPERATOR_RUNNING_MODAL;
+}
+
+static wmOperatorStatus cubemap_size_modal(
+    bContext *C, wmGizmo *gz, const wmEvent *event, eWM_GizmoFlagTweak flags)
+{
+  if (event->type == MOUSEMOVE && gz->interaction_data) {
+    const auto &drag = *static_cast<const CubemapSizeDrag *>(gz->interaction_data);
+    const float2 mouse(float(event->mval[0]), float(event->mval[1]));
+    const float precision = (flags & WM_GIZMO_TWEAK_PRECISE) ? 0.1f : 1.0f;
+    const float radius = drag.start_radius + precision *
+                                              math::dot(mouse - drag.start_mouse,
+                                                        drag.pixels_to_radius);
+    WM_gizmo_target_property_float_set(
+        C, gz, WM_gizmo_target_property_find(gz, "radius"), radius);
+    ED_region_tag_redraw_editor_overlays(CTX_wm_region(C));
+  }
+  return OPERATOR_RUNNING_MODAL;
+}
+
+static void cubemap_size_exit(bContext *C, wmGizmo *gz, bool cancel)
+{
+  wmGizmoProperty *prop = WM_gizmo_target_property_find(gz, "radius");
+  if (!WM_gizmo_target_property_is_valid(prop)) {
+    return;
+  }
+  if (cancel && gz->interaction_data) {
+    const auto &drag = *static_cast<const CubemapSizeDrag *>(gz->interaction_data);
+    WM_gizmo_target_property_float_set(C, gz, prop, drag.start_radius);
+  }
+}
+
+void VIEW3D_GT_cubemap_display_size(wmGizmoType *gzt)
+{
+  gzt->idname = "VIEW3D_GT_cubemap_display_size";
+  gzt->struct_size = sizeof(CameraGuideGizmo);
+  gzt->draw = cubemap_size_draw;
+  gzt->draw_select = cubemap_size_draw_select;
+  gzt->invoke = cubemap_size_invoke;
+  gzt->modal = cubemap_size_modal;
+  gzt->exit = cubemap_size_exit;
+  WM_gizmotype_target_property_def(gzt, "radius", PROP_FLOAT, 1);
+}
+
+
 struct CameraWidgetGroup {
   wmGizmo *dop_dist;
   wmGizmo *focal_len;
   wmGizmo *ortho_scale;
+  wmGizmo *cubemap_radius;
 };
 
 static bool WIDGETGROUP_camera_poll(const bContext *C, wmGizmoGroupType * /*gzgt*/)
@@ -128,6 +337,13 @@ static void WIDGETGROUP_camera_setup(const bContext *C, wmGizmoGroup *gzgroup)
 
     ui::theme::get_color_3fv(TH_GIZMO_PRIMARY, gz->color);
     ui::theme::get_color_3fv(TH_GIZMO_HI, gz->color_hi);
+  }
+
+  {
+    wmGizmo *gz = cagzgroup->cubemap_radius = WM_gizmo_new(
+        "VIEW3D_GT_cubemap_display_size", gzgroup, nullptr);
+    WM_gizmo_set_flag(gz, WM_GIZMO_DRAW_MODAL | WM_GIZMO_DRAW_NO_SCALE, true);
+    WM_gizmo_set_flag(gz, WM_GIZMO_HIDDEN, true);
   }
 
   /* All gizmos must perform undo. */
@@ -238,6 +454,37 @@ static void WIDGETGROUP_camera_refresh(const bContext *C, wmGizmoGroup *gzgroup)
   }
   else {
     WM_gizmo_set_flag(cagzgroup->dop_dist, WM_GIZMO_HIDDEN, true);
+  }
+
+  const bool is_equiangular_cubemap = ca->type == CAM_PANO &&
+                                      ca->panorama_type == CAM_PANORAMA_EQUIANGULAR_CUBEMAP_FACE;
+  const bool is_cylindrical = ca->type == CAM_PANO &&
+                              ca->panorama_type == CAM_PANORAMA_CENTRAL_CYLINDRICAL;
+  const bool is_fisheye = camera::FisheyeGuide::supports(*ca);
+  const bool is_mirror_ball = camera::MirrorBallGuide::supports(*ca);
+  wmGizmo *radius = cagzgroup->cubemap_radius;
+  const RegionView3D *rv3d = CTX_wm_region_view3d(C);
+  const bool is_camera_view = v3d->camera == ob && rv3d && rv3d->persp == RV3D_CAMOB;
+  const bool has_stereo_overlay = v3d->camera == ob && (scene->r.scemode & R_MULTIVIEW) &&
+                                  v3d->stereo3d_flag;
+  const bool custom_outline = is_equiangular_cubemap || is_cylindrical || is_fisheye ||
+                              is_mirror_ball;
+  const bool show_radius = custom_outline && !is_camera_view && !has_stereo_overlay &&
+                           !(v3d->flag2 & V3D_HIDE_OVERLAYS) &&
+                           !(v3d->overlay.flag & V3D_OVERLAY_HIDE_OBJECT_XTRAS) &&
+                           (v3d->gizmo_show_camera & V3D_GIZMO_SHOW_CAMERA_LENS);
+  WM_gizmo_set_flag(radius, WM_GIZMO_HIDDEN, !show_radius);
+  if (custom_outline) {
+    /* The wire handle scales the guide without changing the projection. */
+    WM_gizmo_set_flag(cagzgroup->focal_len, WM_GIZMO_HIDDEN, true);
+    WM_gizmo_set_flag(cagzgroup->ortho_scale, WM_GIZMO_HIDDEN, true);
+    if (show_radius && !is_modal) {
+      static_cast<CameraGuideGizmo *>(radius)->camera = is_equiangular_cubemap ? nullptr : ca;
+      copy_m4_m4(radius->matrix_basis, ob_mat.ptr());
+      normalize_m4(radius->matrix_basis);
+      WM_gizmo_target_property_def_rna(radius, "radius", &camera_ptr, "display_size", -1);
+    }
+    return;
   }
 
   /* TODO: make focal length/ortho ob_scale_inv widget optional. */
@@ -392,6 +639,7 @@ static void WIDGETGROUP_camera_message_subscribe(const bContext *C,
         &rna_Camera_shift_x,
         &rna_Camera_shift_y,
         &rna_Camera_type,
+        &rna_Camera_panorama_type,
         &rna_Camera_lens,
     };
 

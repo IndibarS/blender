@@ -373,6 +373,10 @@ set(SRC
   BKE_cachefile.hh
   BKE_callbacks.hh
   BKE_camera.h
+  BKE_camera_cylindrical_guide.hh
+  BKE_camera_fisheye_guide.hh
+  BKE_camera_fisheye_polynomial_guide.hh
+  BKE_camera_mirrorball_guide.hh
   BKE_ccg.hh
   BKE_cloth.hh
   BKE_collection.hh

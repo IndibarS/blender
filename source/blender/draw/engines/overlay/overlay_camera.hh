@@ -9,6 +9,9 @@
 #pragma once
 
 #include "BKE_camera.h"
+#include "BKE_camera_cylindrical_guide.hh"
+#include "BKE_camera_fisheye_guide.hh"
+#include "BKE_camera_mirrorball_guide.hh"
 #include "BKE_image_gpu.hh"
 #include "BKE_tracking.hh"
 #include "BLI_math_color_c.hh"
@@ -78,12 +81,15 @@ class Cameras : Overlay {
     const SelectionType selection_type_;
     CameraInstanceBuf distances_buf = {selection_type_, "camera_distances_buf"};
     CameraInstanceBuf frame_buf = {selection_type_, "camera_frame_buf"};
+    CameraInstanceBuf ortho_box_buf = {selection_type_, "camera_ortho_box_buf"};
+    CameraInstanceBuf equiangular_cubemap_buf = {selection_type_, "camera_equiangular_cubemap_buf"};
     CameraInstanceBuf tria_buf = {selection_type_, "camera_tria_buf"};
     CameraInstanceBuf tria_wire_buf = {selection_type_, "camera_tria_wire_buf"};
     CameraInstanceBuf volume_buf = {selection_type_, "camera_volume_buf"};
     CameraInstanceBuf volume_wire_buf = {selection_type_, "camera_volume_wire_buf"};
     CameraInstanceBuf sphere_solid_buf = {selection_type_, "camera_sphere_solid_buf"};
     LinePrimitiveBuf stereo_connect_lines = {selection_type_, "camera_dashed_lines_buf"};
+    CameraInstanceBuf panorama_lines = {selection_type_, "camera_panorama_lines"};
     LinePrimitiveBuf tracking_path = {selection_type_, "camera_tracking_path_buf"};
     Empties::CallBuffers empties{selection_type_};
   } call_buffers_;
@@ -111,6 +117,8 @@ class Cameras : Overlay {
     if (extras_enabled_ || motion_tracking_enabled_) {
       call_buffers_.distances_buf.clear();
       call_buffers_.frame_buf.clear();
+      call_buffers_.ortho_box_buf.clear();
+      call_buffers_.equiangular_cubemap_buf.clear();
       call_buffers_.tria_buf.clear();
       call_buffers_.tria_wire_buf.clear();
       call_buffers_.volume_buf.clear();
@@ -118,6 +126,7 @@ class Cameras : Overlay {
       call_buffers_.sphere_solid_buf.clear();
       call_buffers_.stereo_connect_lines.clear();
       call_buffers_.tracking_path.clear();
+      call_buffers_.panorama_lines.clear();
       Empties::begin_sync(call_buffers_.empties);
     }
 
@@ -200,6 +209,10 @@ class Cameras : Overlay {
       sub_pass.shader_set(res.shaders->extra_shape.get());
       call_buffers_.distances_buf.end_sync(sub_pass, res.shapes.camera_distances.get());
       call_buffers_.frame_buf.end_sync(sub_pass, res.shapes.camera_frame.get());
+      call_buffers_.ortho_box_buf.end_sync(sub_pass, res.shapes.camera_ortho_box.get());
+      call_buffers_.panorama_lines.end_sync(sub_pass, res.shapes.ground_line.get());
+      call_buffers_.equiangular_cubemap_buf.end_sync(sub_pass,
+                                                    res.shapes.camera_equiangular_cubemap.get());
       call_buffers_.tria_buf.end_sync(sub_pass, res.shapes.camera_tria.get());
       call_buffers_.tria_wire_buf.end_sync(sub_pass, res.shapes.camera_tria_wire.get());
       call_buffers_.sphere_solid_buf.end_sync(sub_pass, res.shapes.sphere_low_detail.get());
@@ -307,6 +320,20 @@ class Cameras : Overlay {
     const bool is_selection_camera_stereo = is_select && is_camera_view && is_multiview &&
                                             is_stereo3d_view;
 
+    const bool show_equiangular_cubemap = !is_camera_view && !is_stereo3d_display_extra &&
+                                           cam.type == CAM_PANO &&
+                                           cam.panorama_type == CAM_PANORAMA_EQUIANGULAR_CUBEMAP_FACE;
+
+    const bool show_cylindrical = !is_camera_view && !is_stereo3d_display_extra &&
+                                  cam.type == CAM_PANO &&
+                                  cam.panorama_type == CAM_PANORAMA_CENTRAL_CYLINDRICAL;
+
+    const bool show_fisheye = !is_camera_view && !is_stereo3d_display_extra &&
+                              camera::FisheyeGuide::supports(cam);
+
+    const bool show_mirror_ball = !is_camera_view && !is_stereo3d_display_extra &&
+                                  camera::MirrorBallGuide::supports(cam);
+
     float3 scale = math::to_scale(ob->object_to_world());
     /* BKE_camera_multiview_model_matrix already accounts for scale, don't do it here. */
     if (is_selection_camera_stereo) {
@@ -373,19 +400,143 @@ class Cameras : Overlay {
         sync_stereoscopy_extra(
             *DEG_get_bmain(state.depsgraph), data, select_id, scene, v3d, res, ob);
       }
+      else if (show_equiangular_cubemap) {
+        float4x4 face_mat = mat;
+        auto axes = face_mat.view<3, 3>();
+        axes *= cam.drawsize;
+        const bool is_face_handle_active = ob_ref.is_active(state.object_active) && !is_select &&
+                                           !(v3d->gizmo_flag &
+                                             (V3D_GIZMO_HIDE | V3D_GIZMO_HIDE_CONTEXT)) &&
+                                           (v3d->gizmo_show_camera & V3D_GIZMO_SHOW_CAMERA_LENS);
+        /* Pass the camera gizmo theme color separately from the fixed corner ray color. */
+        face_mat[3][3] = is_face_handle_active ? 1.0f : 0.0f;
+        if (is_face_handle_active) {
+          float rgb[3];
+          ui::theme::get_color_3fv(TH_GIZMO_PRIMARY, rgb);
+          for (const int i : IndexRange(3)) {
+            face_mat[i][3] = rgb[i];
+          }
+        }
+        call_buffers_.equiangular_cubemap_buf.append(CameraInstanceData(face_mat, data.color_),
+                                                    select_id);
+      }
+      else if (show_cylindrical || show_fisheye || show_mirror_ball) {
+        const bool interactive = ob_ref.is_active(state.object_active) && !is_select &&
+                                 !(v3d->gizmo_flag & (V3D_GIZMO_HIDE | V3D_GIZMO_HIDE_CONTEXT)) &&
+                                 (v3d->gizmo_show_camera & V3D_GIZMO_SHOW_CAMERA_LENS);
+        const float4 wire_color(data.color_.xyz(), 1.0f);
+        float4 guide_color = wire_color;
+        if (interactive) {
+          ui::theme::get_color_3fv(TH_GIZMO_PRIMARY, &guide_color.x);
+        }
+        auto append_world = [&](const float3 &a, const float3 &b, const float4 &color) {
+          /* Keep the unit Z segment of the shared ground glyph, collapsing its XY marker. */
+          float4x4 segment = float4x4::zero();
+          segment.location() = a;
+          segment.z_axis() = b - a;
+          call_buffers_.panorama_lines.append(CameraInstanceData(segment, color), select_id);
+        };
+        auto append = [&](const float3 &a, const float3 &b, const float4 &color) {
+          append_world(math::transform_point(mat, a), math::transform_point(mat, b), color);
+        };
+        const float3 eye = camera::CylindricalGuide::local_eye(
+            mat, rv3d->is_persp, float3(rv3d->viewinv[3]), float3(rv3d->viewinv[2]));
+        auto append_outline = [&](float3 a, float3 b) { append(a, b, guide_color); };
+        if (show_mirror_ball) {
+          const camera::MirrorBallGuide guide(mat, float4x4(rv3d->viewinv), cam.drawsize);
+          guide.outline([&](float3 a, float3 b) { append_world(a, b, guide_color); });
+        }
+        else if (show_fisheye) {
+          const camera::FisheyeGuide guide(cam, *scene);
+          guide.outline(eye, rv3d->is_persp, append_outline);
+          if (guide.polynomial && guide.polynomial->folds && interactive && state.dt) {
+            static constexpr char label[] = "Lens polynomial folds within the image";
+            const uchar warning[4] = {255, 168, 80, 255};
+            DRW_text_cache_add(state.dt,
+                               mat.location(),
+                               label,
+                               sizeof(label) - 1,
+                               10,
+                               -25,
+                               DRW_TEXT_CACHE_GLOBALSPACE | DRW_TEXT_CACHE_STRING_PTR,
+                               warning,
+                               true);
+          }
+        }
+        else {
+          const camera::CylindricalGuide guide(cam);
+          guide.outline(eye, rv3d->is_persp, append_outline);
+          /* At a full wrap the two meridians coincide, so draw each seam corner only once. */
+          for (const float height : {guide.bottom, guide.top}) {
+            append(float3(0), guide.point(guide.start, height), wire_color);
+            if (!guide.full()) {
+              append(float3(0), guide.point(guide.end, height), wire_color);
+            }
+          }
+          if (guide.full()) {
+            append(guide.point(guide.start, guide.bottom),
+                   guide.point(guide.start, guide.top), wire_color);
+          }
+        }
+      }
+      else if (cam.type == CAM_ORTHO) {
+        /* Keep the original frame at data.depth (and thus its alignment with the
+         * native scale gizmo). At the camera origin plane, use the same rectangle
+         * rather than converging all four edges onto a point. */
+        const float frame_dist = std::abs(data.depth);
+        float4x4 box_mat = mat;
+        box_mat.location() += mat.x_axis() * (center.x * frame_dist) +
+                              mat.y_axis() * (center.y * frame_dist);
+        box_mat.x_axis() *= corner.x * frame_dist;
+        box_mat.y_axis() *= corner.y * frame_dist;
+        box_mat.z_axis() *= data.depth;
+        CameraInstanceData box_data(box_mat, data.color_);
+        call_buffers_.ortho_box_buf.append(box_data, select_id);
+      }
       else {
         call_buffers_.frame_buf.append(data, select_id);
       }
     }
 
-    if (!is_camera_view) {
-      /* Triangle. */
-      float tria_size = 0.7f * drawsize / fabsf(data.depth);
-      float tria_margin = 0.1f * drawsize / fabsf(data.depth);
-      data.center_x = center.x;
-      data.center_y = center.y + data.corner_y + tria_margin + tria_size;
-      data.corner_x = data.corner_y = -tria_size;
-      (is_active ? call_buffers_.tria_buf : call_buffers_.tria_wire_buf).append(data, select_id);
+    if (!is_camera_view && !show_fisheye) {
+      auto append_up_marker = [&](CameraInstanceData &marker, float center_x, float top) {
+        const float tria_size = 0.7f * drawsize / std::abs(marker.depth);
+        const float tria_margin = 0.1f * drawsize / std::abs(marker.depth);
+        marker.center_x = center_x;
+        marker.center_y = top + tria_margin + tria_size;
+        marker.corner_x = marker.corner_y = -tria_size;
+        (is_active ? call_buffers_.tria_buf : call_buffers_.tria_wire_buf).append(marker, select_id);
+      };
+      if (show_mirror_ball) {
+        const camera::MirrorBallGuide guide(mat, float4x4(rv3d->viewinv), cam.drawsize);
+        CameraInstanceData marker(data);
+        /* Keep the native triangle in the camera XY plane, perpendicular to local -Z.
+         * Translate it to the billboard rim without billboarding the triangle itself. */
+        marker.matrix.location() = guide.center +
+                                   guide.radius * (guide.up - mat.y_axis() + mat.z_axis());
+        marker.depth = -guide.radius;
+        append_up_marker(marker, 0.0f, 1.0f);
+      }
+      else if (show_cylindrical) {
+        /* Place the stock triangle on the tangent plane of the upper rim's midpoint. */
+        const camera::CylindricalGuide guide(cam);
+        const float angle = guide.mid_angle();
+        const float c = std::cos(angle);
+        const float s = std::sin(angle);
+        CameraInstanceData marker(data);
+        marker.matrix.x_axis() = c * mat.x_axis() + s * mat.z_axis();
+        marker.matrix.z_axis() = c * mat.z_axis() - s * mat.x_axis();
+        marker.depth = -guide.radius;
+        append_up_marker(marker, 0.0f, guide.top / guide.radius);
+      }
+      else {
+        /* Attach the native up marker to the midpoint of the top edge. */
+        if (show_equiangular_cubemap) {
+          data.depth = -cam.drawsize * float(M_SQRT1_2);
+        }
+        const float top = show_equiangular_cubemap ? 1.0f : center.y + data.corner_y;
+        append_up_marker(data, show_equiangular_cubemap ? 0.0f : center.x, top);
+      }
     }
 
     if (cam.flag & CAM_SHOWLIMITS) {
