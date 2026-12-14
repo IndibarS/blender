@@ -388,6 +388,19 @@ class Cameras : Overlay {
         float4x4 face_mat = mat;
         auto axes = face_mat.view<3, 3>();
         axes *= cam.drawsize;
+        const bool is_face_handle_active = ob_ref.is_active(state.object_active) && !is_select &&
+                                           !(v3d->gizmo_flag &
+                                             (V3D_GIZMO_HIDE | V3D_GIZMO_HIDE_CONTEXT)) &&
+                                           (v3d->gizmo_show_camera & V3D_GIZMO_SHOW_CAMERA_LENS);
+        /* Pass the camera gizmo theme color separately from the fixed corner ray color. */
+        face_mat[3][3] = is_face_handle_active ? 1.0f : 0.0f;
+        if (is_face_handle_active) {
+          float rgb[3];
+          ui::theme::get_color_3fv(TH_GIZMO_PRIMARY, rgb);
+          for (const int i : IndexRange(3)) {
+            face_mat[i][3] = rgb[i];
+          }
+        }
         call_buffers_.equiangular_cubemap_buf.append(CameraInstanceData(face_mat, data.color_),
                                                     select_id);
       }

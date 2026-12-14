@@ -898,10 +898,10 @@ ShapeCache::ShapeCache()
       for (const int i : IndexRange(segments)) {
         const float a = -1.0f + 2.0f * float(i) / segments;
         const float b = -1.0f + 2.0f * float(i + 1) / segments;
-        verts.append({point(a, edge), VCLASS_NONE});
-        verts.append({point(b, edge), VCLASS_NONE});
-        verts.append({point(edge, a), VCLASS_NONE});
-        verts.append({point(edge, b), VCLASS_NONE});
+        verts.append({point(a, edge), VCLASS_CAMERA_CUBEMAP_RIM});
+        verts.append({point(b, edge), VCLASS_CAMERA_CUBEMAP_RIM});
+        verts.append({point(edge, a), VCLASS_CAMERA_CUBEMAP_RIM});
+        verts.append({point(edge, b), VCLASS_CAMERA_CUBEMAP_RIM});
       }
     }
     for (const float u : {-1.0f, 1.0f}) {

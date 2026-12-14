@@ -76,6 +76,7 @@ enum [[host_shared]] VertexClass : uint32_t {
   VCLASS_EMPTY_AXES_SHADOW = 1 << 13,
   VCLASS_EMPTY_SIZE = 1 << 14,
   VCLASS_CAMERA_CUBEMAP_SILHOUETTE = 1 << 15,
+  VCLASS_CAMERA_CUBEMAP_RIM = 1 << 16,
 };
 #ifndef GPU_SHADER
 ENUM_OPERATORS(VertexClass)

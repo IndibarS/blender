@@ -244,6 +244,12 @@ void vert_main([[resource_table]] const Resources &srt,
     v_out.final_color.a = 1.0f;
   }
 
+  if (inst_data.w != 0.0f &&
+      flag_test(v_in.vclass, VCLASS_CAMERA_CUBEMAP_RIM | VCLASS_CAMERA_CUBEMAP_SILHOUETTE))
+  {
+    v_out.final_color = float4(inst_data.xyz, 1.0f);
+  }
+
   /* Not exclusive with previous flags. */
   if (flag_test(v_in.vclass, VCLASS_CAMERA_VOLUME)) {
     /* Unpack final color. */
