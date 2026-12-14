@@ -5,6 +5,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <optional>
+
+#include "BKE_camera_fisheye_polynomial_guide.hh"
 
 #include "BLI_math_vector.hh"
 #include "BLI_utildefines.hh"
@@ -21,11 +24,15 @@ struct FisheyeGuide {
   float sin_quarter_fov;
   bool equisolid;
   float2 low, high;
+  std::optional<PolynomialFisheyeProjection> polynomial;
 
   static bool supports(const Camera &cam)
   {
     return cam.type == CAM_PANO &&
-           ELEM(cam.panorama_type, CAM_PANORAMA_FISHEYE_EQUIDISTANT, CAM_PANORAMA_FISHEYE_EQUISOLID);
+           ELEM(cam.panorama_type,
+                CAM_PANORAMA_FISHEYE_EQUIDISTANT,
+                CAM_PANORAMA_FISHEYE_EQUISOLID,
+                CAM_PANORAMA_FISHEYE_LENS_POLYNOMIAL);
   }
 
   FisheyeGuide(const Camera &cam, const Scene &scene)
@@ -35,13 +42,21 @@ struct FisheyeGuide {
         equisolid(cam.panorama_type == CAM_PANORAMA_FISHEYE_EQUISOLID)
   {
     float2 dimensions(2.0f);
-    if (equisolid) {
+    const bool is_polynomial = cam.panorama_type == CAM_PANORAMA_FISHEYE_LENS_POLYNOMIAL;
+    if (equisolid || is_polynomial) {
       /* Match blender_camera_sync: the fitted dimension retains the active sensor size. */
       const float x = std::max(float(scene.r.xsch) * scene.r.xasp, 1e-5f);
       const float y = std::max(float(scene.r.ysch) * scene.r.yasp, 1e-5f);
       const bool horizontal = cam.sensor_fit == CAMERA_SENSOR_FIT_HOR ||
                               (cam.sensor_fit == CAMERA_SENSOR_FIT_AUTO && x > y);
       const float sensor = cam.sensor_fit == CAMERA_SENSOR_FIT_VERT ? cam.sensor_y : cam.sensor_x;
+      if (is_polynomial) {
+        const float2 sensor_dimensions = (horizontal ? float2(1, y / x) : float2(x / y, 1)) * sensor;
+        polynomial.emplace(cam, sensor_dimensions);
+        low = polynomial->low;
+        high = polynomial->high;
+        return;
+      }
       const float max_image_radius = std::max(2.0f * cam.fisheye_lens * sin_quarter_fov, 1e-5f);
       dimensions = (horizontal ? float2(1, y / x) : float2(x / y, 1)) *
                    (sensor / max_image_radius);
@@ -72,6 +87,9 @@ struct FisheyeGuide {
 
   bool covers(const float3 unit_direction) const
   {
+    if (polynomial) {
+      return polynomial->covers(unit_direction);
+    }
     const float2 xy = unit_direction.xy();
     const float side = math::length(xy);
     const float theta = std::atan2(side, -unit_direction.z);
@@ -87,7 +105,7 @@ struct FisheyeGuide {
 
   template<typename Fn> void outline(const float3 eye, bool perspective, Fn &&append) const
   {
-    if (low.x > 1.0f || low.y > 1.0f || high.x < -1.0f || high.y < -1.0f) {
+    if (!polynomial && (low.x > 1.0f || low.y > 1.0f || high.x < -1.0f || high.y < -1.0f)) {
       return;
     }
     auto add = [&](const float3 &a, const float3 &b) {
@@ -95,60 +113,65 @@ struct FisheyeGuide {
         append(a, b);
       }
     };
-    /* Walk the edge of the valid image: circular FOV cutoff plus the cropped film edges. */
-    constexpr int segments = 128;
     constexpr float tau = float(2 * M_PI);
-    Vector<float, segments + 9> angles;
-    for (int i = 0; i <= segments; i++) {
-      angles.append(tau * float(i) / segments);
+    if (polynomial) {
+      polynomial->frame_boundary(add);
     }
-    auto add_angle = [&](const float u, const float v) {
-      const float phi = std::atan2(v, u);
-      angles.append(phi < 0.0f ? tau + phi : phi);
-    };
-    for (const float x : {low.x, high.x}) {
-      if (std::abs(x) < 1.0f) {
-        const float y = std::sqrt(1.0f - x * x);
-        add_angle(x, y);
-        add_angle(x, -y);
+    else {
+      /* Walk the edge of the valid image: circular FOV cutoff plus the cropped film edges. */
+      constexpr int segments = 128;
+      Vector<float, segments + 9> angles;
+      for (int i = 0; i <= segments; i++) {
+        angles.append(tau * float(i) / segments);
       }
-    }
-    for (const float y : {low.y, high.y}) {
-      if (std::abs(y) < 1.0f) {
-        const float x = std::sqrt(1.0f - y * y);
-        add_angle(x, y);
-        add_angle(-x, y);
-      }
-    }
-    std::sort(angles.begin(), angles.end());
-    auto disk_edge = [](float phi) { return float2(std::cos(phi), std::sin(phi)); };
-    if (half_fov < float(M_PI) - 1e-6f) {
-      for (const int i : IndexRange(angles.size() - 1)) {
-        if (in_frame(disk_edge((angles[i] + angles[i + 1]) * 0.5f))) {
-          add(to_sphere(disk_edge(angles[i])), to_sphere(disk_edge(angles[i + 1])));
+      auto add_angle = [&](const float u, const float v) {
+        const float phi = std::atan2(v, u);
+        angles.append(phi < 0.0f ? tau + phi : phi);
+      };
+      for (const float x : {low.x, high.x}) {
+        if (std::abs(x) < 1.0f) {
+          const float y = std::sqrt(1.0f - x * x);
+          add_angle(x, y);
+          add_angle(x, -y);
         }
       }
-    }
-    for (const int axis : IndexRange(2)) {
-      const int other = 1 - axis;
-      for (const float fixed : {low[axis], high[axis]}) {
-        if (std::abs(fixed) >= 1.0f) {
-          continue;
+      for (const float y : {low.y, high.y}) {
+        if (std::abs(y) < 1.0f) {
+          const float x = std::sqrt(1.0f - y * y);
+          add_angle(x, y);
+          add_angle(-x, y);
         }
-        const float edge = std::sqrt(1.0f - fixed * fixed);
-        const float lo = std::max(-edge, low[other]);
-        const float hi = std::min(edge, high[other]);
-        if (lo >= hi) {
-          continue;
+      }
+      std::sort(angles.begin(), angles.end());
+      auto disk_edge = [](float phi) { return float2(std::cos(phi), std::sin(phi)); };
+      if (half_fov < float(M_PI) - 1e-6f) {
+        for (const int i : IndexRange(angles.size() - 1)) {
+          if (in_frame(disk_edge((angles[i] + angles[i + 1]) * 0.5f))) {
+            add(to_sphere(disk_edge(angles[i])), to_sphere(disk_edge(angles[i + 1])));
+          }
         }
-        float2 a(0), b(0);
-        a[axis] = b[axis] = fixed;
-        a[other] = lo;
-        constexpr int curve_segments = 48;
-        for (int i = 1; i <= curve_segments; i++) {
-          b[other] = math::interpolate(lo, hi, float(i) / curve_segments);
-          add(to_sphere(a), to_sphere(b));
-          a = b;
+      }
+      for (const int axis : IndexRange(2)) {
+        const int other = 1 - axis;
+        for (const float fixed : {low[axis], high[axis]}) {
+          if (std::abs(fixed) >= 1.0f) {
+            continue;
+          }
+          const float edge = std::sqrt(1.0f - fixed * fixed);
+          const float lo = std::max(-edge, low[other]);
+          const float hi = std::min(edge, high[other]);
+          if (lo >= hi) {
+            continue;
+          }
+          float2 a(0), b(0);
+          a[axis] = b[axis] = fixed;
+          a[other] = lo;
+          constexpr int curve_segments = 48;
+          for (int i = 1; i <= curve_segments; i++) {
+            b[other] = math::interpolate(lo, hi, float(i) / curve_segments);
+            add(to_sphere(a), to_sphere(b));
+            a = b;
+          }
         }
       }
     }

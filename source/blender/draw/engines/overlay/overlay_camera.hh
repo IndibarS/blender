@@ -449,6 +449,19 @@ class Cameras : Overlay {
         else if (show_fisheye) {
           const camera::FisheyeGuide guide(cam, *scene);
           guide.outline(eye, rv3d->is_persp, append_outline);
+          if (guide.polynomial && guide.polynomial->folds && interactive && state.dt) {
+            static constexpr char label[] = "Lens polynomial folds within the image";
+            const uchar warning[4] = {255, 168, 80, 255};
+            DRW_text_cache_add(state.dt,
+                               mat.location(),
+                               label,
+                               sizeof(label) - 1,
+                               10,
+                               -25,
+                               DRW_TEXT_CACHE_GLOBALSPACE | DRW_TEXT_CACHE_STRING_PTR,
+                               warning,
+                               true);
+          }
         }
         else {
           const camera::CylindricalGuide guide(cam);
