@@ -885,6 +885,34 @@ ShapeCache::ShapeCache()
     camera_ortho_box = make_batch(
         GPU_batch_create_ex(GPU_PRIM_LINES, vbo_from_vector(verts), nullptr, GPU_BATCH_OWNS_VBO));
   }
+  /* Single equiangular cubemap face on the unit sphere, viewed along camera-local -Z. */
+  {
+    constexpr int segments = 24;
+    const auto point = [](float u, float v) {
+      return math::normalize(float3(std::tan(u * float(M_PI_4)),
+                                    std::tan(v * float(M_PI_4)),
+                                    -1.0f));
+    };
+    Vector<Vertex> verts;
+    for (const float q : {-1.0f, -0.5f, 0.0f, 0.5f, 1.0f}) {
+      for (const int i : IndexRange(segments)) {
+        const float a = -1.0f + 2.0f * float(i) / segments;
+        const float b = -1.0f + 2.0f * float(i + 1) / segments;
+        verts.append({point(a, q), VCLASS_NONE});
+        verts.append({point(b, q), VCLASS_NONE});
+        verts.append({point(q, a), VCLASS_NONE});
+        verts.append({point(q, b), VCLASS_NONE});
+      }
+    }
+    for (const float u : {-1.0f, 1.0f}) {
+      for (const float v : {-1.0f, 1.0f}) {
+        verts.append({float3(0.0f), VCLASS_NONE});
+        verts.append({point(u, v), VCLASS_NONE});
+      }
+    }
+    camera_equiangular_cubemap = make_batch(
+        GPU_batch_create_ex(GPU_PRIM_LINES, vbo_from_vector(verts), nullptr, GPU_BATCH_OWNS_VBO));
+  }
   /* camera tria */
   {
     const Vector<float2> triangle = {{-1.0f, 1.0f}, {1.0f, 1.0f}, {0.0f, 0.0f}};

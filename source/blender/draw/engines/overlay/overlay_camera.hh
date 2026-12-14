@@ -79,6 +79,7 @@ class Cameras : Overlay {
     CameraInstanceBuf distances_buf = {selection_type_, "camera_distances_buf"};
     CameraInstanceBuf frame_buf = {selection_type_, "camera_frame_buf"};
     CameraInstanceBuf ortho_box_buf = {selection_type_, "camera_ortho_box_buf"};
+    CameraInstanceBuf equiangular_cubemap_buf = {selection_type_, "camera_equiangular_cubemap_buf"};
     CameraInstanceBuf tria_buf = {selection_type_, "camera_tria_buf"};
     CameraInstanceBuf tria_wire_buf = {selection_type_, "camera_tria_wire_buf"};
     CameraInstanceBuf volume_buf = {selection_type_, "camera_volume_buf"};
@@ -113,6 +114,7 @@ class Cameras : Overlay {
       call_buffers_.distances_buf.clear();
       call_buffers_.frame_buf.clear();
       call_buffers_.ortho_box_buf.clear();
+      call_buffers_.equiangular_cubemap_buf.clear();
       call_buffers_.tria_buf.clear();
       call_buffers_.tria_wire_buf.clear();
       call_buffers_.volume_buf.clear();
@@ -203,6 +205,8 @@ class Cameras : Overlay {
       call_buffers_.distances_buf.end_sync(sub_pass, res.shapes.camera_distances.get());
       call_buffers_.frame_buf.end_sync(sub_pass, res.shapes.camera_frame.get());
       call_buffers_.ortho_box_buf.end_sync(sub_pass, res.shapes.camera_ortho_box.get());
+      call_buffers_.equiangular_cubemap_buf.end_sync(sub_pass,
+                                                    res.shapes.camera_equiangular_cubemap.get());
       call_buffers_.tria_buf.end_sync(sub_pass, res.shapes.camera_tria.get());
       call_buffers_.tria_wire_buf.end_sync(sub_pass, res.shapes.camera_tria_wire.get());
       call_buffers_.sphere_solid_buf.end_sync(sub_pass, res.shapes.sphere_low_detail.get());
@@ -310,6 +314,10 @@ class Cameras : Overlay {
     const bool is_selection_camera_stereo = is_select && is_camera_view && is_multiview &&
                                             is_stereo3d_view;
 
+    const bool show_equiangular_cubemap = !is_camera_view && !is_stereo3d_display_extra &&
+                                           cam.type == CAM_PANO &&
+                                           cam.panorama_type == CAM_PANORAMA_EQUIANGULAR_CUBEMAP_FACE;
+
     float3 scale = math::to_scale(ob->object_to_world());
     /* BKE_camera_multiview_model_matrix already accounts for scale, don't do it here. */
     if (is_selection_camera_stereo) {
@@ -376,6 +384,13 @@ class Cameras : Overlay {
         sync_stereoscopy_extra(
             *DEG_get_bmain(state.depsgraph), data, select_id, scene, v3d, res, ob);
       }
+      else if (show_equiangular_cubemap) {
+        float4x4 face_mat = mat;
+        auto axes = face_mat.view<3, 3>();
+        axes *= cam.drawsize;
+        call_buffers_.equiangular_cubemap_buf.append(CameraInstanceData(face_mat, data.color_),
+                                                    select_id);
+      }
       else if (cam.type == CAM_ORTHO) {
         /* Keep the original frame at data.depth (and thus its alignment with the
          * native scale gizmo). At the camera origin plane, use the same rectangle
@@ -396,11 +411,15 @@ class Cameras : Overlay {
     }
 
     if (!is_camera_view) {
-      /* Triangle. */
-      float tria_size = 0.7f * drawsize / fabsf(data.depth);
-      float tria_margin = 0.1f * drawsize / fabsf(data.depth);
-      data.center_x = center.x;
-      data.center_y = center.y + data.corner_y + tria_margin + tria_size;
+      /* Attach the native up marker to the midpoint of the top edge. */
+      if (show_equiangular_cubemap) {
+        data.depth = -cam.drawsize * float(M_SQRT1_2);
+      }
+      const float tria_size = 0.7f * drawsize / std::abs(data.depth);
+      const float tria_margin = 0.1f * drawsize / std::abs(data.depth);
+      data.center_x = show_equiangular_cubemap ? 0.0f : center.x;
+      const float top = show_equiangular_cubemap ? 1.0f : center.y + data.corner_y;
+      data.center_y = top + tria_margin + tria_size;
       data.corner_x = data.corner_y = -tria_size;
       (is_active ? call_buffers_.tria_buf : call_buffers_.tria_wire_buf).append(data, select_id);
     }

@@ -47,6 +47,7 @@ struct CameraWidgetGroup {
   wmGizmo *dop_dist;
   wmGizmo *focal_len;
   wmGizmo *ortho_scale;
+  wmGizmo *cubemap_radius;
 };
 
 static bool WIDGETGROUP_camera_poll(const bContext *C, wmGizmoGroupType * /*gzgt*/)
@@ -128,6 +129,16 @@ static void WIDGETGROUP_camera_setup(const bContext *C, wmGizmoGroup *gzgroup)
 
     ui::theme::get_color_3fv(TH_GIZMO_PRIMARY, gz->color);
     ui::theme::get_color_3fv(TH_GIZMO_HI, gz->color_hi);
+  }
+
+  {
+    wmGizmo *gz = cagzgroup->cubemap_radius = WM_gizmo_new_ptr(gzt_arrow, gzgroup, nullptr);
+    RNA_enum_set(gz->ptr, "draw_style", ED_GIZMO_ARROW_STYLE_BOX);
+    RNA_float_set(gz->ptr, "length", 0.0f);
+    WM_gizmo_set_scale(gz, 0.65f);
+    ui::theme::get_color_3fv(TH_GIZMO_PRIMARY, gz->color);
+    ui::theme::get_color_3fv(TH_GIZMO_HI, gz->color_hi);
+    WM_gizmo_set_flag(gz, WM_GIZMO_HIDDEN, true);
   }
 
   /* All gizmos must perform undo. */
@@ -238,6 +249,30 @@ static void WIDGETGROUP_camera_refresh(const bContext *C, wmGizmoGroup *gzgroup)
   }
   else {
     WM_gizmo_set_flag(cagzgroup->dop_dist, WM_GIZMO_HIDDEN, true);
+  }
+
+  const bool is_equiangular_cubemap = ca->type == CAM_PANO &&
+                                      ca->panorama_type == CAM_PANORAMA_EQUIANGULAR_CUBEMAP_FACE;
+  wmGizmo *radius = cagzgroup->cubemap_radius;
+  const RegionView3D *rv3d = CTX_wm_region_view3d(C);
+  const bool is_camera_view = v3d->camera == ob && rv3d && rv3d->persp == RV3D_CAMOB;
+  const bool has_stereo_overlay = v3d->camera == ob && (scene->r.scemode & R_MULTIVIEW) &&
+                                  v3d->stereo3d_flag;
+  const bool show_radius = is_equiangular_cubemap && !is_camera_view && !has_stereo_overlay &&
+                           (v3d->gizmo_show_camera & V3D_GIZMO_SHOW_CAMERA_LENS);
+  WM_gizmo_set_flag(radius, WM_GIZMO_HIDDEN, !show_radius);
+  if (is_equiangular_cubemap) {
+    /* A cubemap face has fixed angular coverage. The side handle changes only its display size. */
+    WM_gizmo_set_flag(cagzgroup->focal_len, WM_GIZMO_HIDDEN, true);
+    WM_gizmo_set_flag(cagzgroup->ortho_scale, WM_GIZMO_HIDDEN, true);
+    if (show_radius && !is_modal) {
+      const float3 side = math::normalize(math::normalize(ob_mat.x_axis()) +
+                                         math::normalize(float3(dir)));
+      WM_gizmo_set_matrix_location(radius, ob_mat.location());
+      WM_gizmo_set_matrix_rotation_from_yz_axis(radius, ob_mat.ptr()[1], side);
+      WM_gizmo_target_property_def_rna(radius, "offset", &camera_ptr, "display_size", -1);
+    }
+    return;
   }
 
   /* TODO: make focal length/ortho ob_scale_inv widget optional. */
@@ -392,6 +427,7 @@ static void WIDGETGROUP_camera_message_subscribe(const bContext *C,
         &rna_Camera_shift_x,
         &rna_Camera_shift_y,
         &rna_Camera_type,
+        &rna_Camera_panorama_type,
         &rna_Camera_lens,
     };
 

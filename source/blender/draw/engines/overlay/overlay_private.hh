@@ -367,6 +367,7 @@ class ShapeCache {
   BatchPtr camera_distances;
   BatchPtr camera_frame;
   BatchPtr camera_ortho_box;
+  BatchPtr camera_equiangular_cubemap;
   BatchPtr camera_tria_wire;
   BatchPtr camera_tria;
 
