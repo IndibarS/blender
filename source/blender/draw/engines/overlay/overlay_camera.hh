@@ -445,17 +445,6 @@ class Cameras : Overlay {
           append(guide.point(guide.start, guide.bottom),
                  guide.point(guide.start, guide.top), wire_color);
         }
-        /* Mark camera-local up above the middle of the upper rim. */
-        const float angle = guide.mid_angle();
-        const float3 base = guide.point(angle, guide.top + cam.drawsize * 0.06f);
-        const float3 half_width = float3(std::cos(angle), 0, std::sin(angle)) *
-                                  (cam.drawsize * 0.09f);
-        const float3 left = base - half_width;
-        const float3 right = base + half_width;
-        const float3 tip = base + float3(0, cam.drawsize * 0.15f, 0);
-        append(left, right, wire_color);
-        append(right, tip, wire_color);
-        append(tip, left, wire_color);
       }
       else if (cam.type == CAM_ORTHO) {
         /* Keep the original frame at data.depth (and thus its alignment with the
@@ -476,18 +465,35 @@ class Cameras : Overlay {
       }
     }
 
-    if (!is_camera_view && !show_cylindrical) {
-      /* Attach the native up marker to the midpoint of the top edge. */
-      if (show_equiangular_cubemap) {
-        data.depth = -cam.drawsize * float(M_SQRT1_2);
+    if (!is_camera_view) {
+      auto append_up_marker = [&](CameraInstanceData &marker, float center_x, float top) {
+        const float tria_size = 0.7f * drawsize / std::abs(marker.depth);
+        const float tria_margin = 0.1f * drawsize / std::abs(marker.depth);
+        marker.center_x = center_x;
+        marker.center_y = top + tria_margin + tria_size;
+        marker.corner_x = marker.corner_y = -tria_size;
+        (is_active ? call_buffers_.tria_buf : call_buffers_.tria_wire_buf).append(marker, select_id);
+      };
+      if (show_cylindrical) {
+        /* Place the stock triangle on the tangent plane of the upper rim's midpoint. */
+        const camera::CylindricalGuide guide(cam);
+        const float angle = guide.mid_angle();
+        const float c = std::cos(angle);
+        const float s = std::sin(angle);
+        CameraInstanceData marker(data);
+        marker.matrix.x_axis() = c * mat.x_axis() + s * mat.z_axis();
+        marker.matrix.z_axis() = c * mat.z_axis() - s * mat.x_axis();
+        marker.depth = -guide.radius;
+        append_up_marker(marker, 0.0f, guide.top / guide.radius);
       }
-      const float tria_size = 0.7f * drawsize / std::abs(data.depth);
-      const float tria_margin = 0.1f * drawsize / std::abs(data.depth);
-      data.center_x = show_equiangular_cubemap ? 0.0f : center.x;
-      const float top = show_equiangular_cubemap ? 1.0f : center.y + data.corner_y;
-      data.center_y = top + tria_margin + tria_size;
-      data.corner_x = data.corner_y = -tria_size;
-      (is_active ? call_buffers_.tria_buf : call_buffers_.tria_wire_buf).append(data, select_id);
+      else {
+        /* Attach the native up marker to the midpoint of the top edge. */
+        if (show_equiangular_cubemap) {
+          data.depth = -cam.drawsize * float(M_SQRT1_2);
+        }
+        const float top = show_equiangular_cubemap ? 1.0f : center.y + data.corner_y;
+        append_up_marker(data, show_equiangular_cubemap ? 0.0f : center.x, top);
+      }
     }
 
     if (cam.flag & CAM_SHOWLIMITS) {
