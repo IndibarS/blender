@@ -497,11 +497,10 @@ class Cameras : Overlay {
       if (show_mirror_ball) {
         const camera::MirrorBallGuide guide(mat, float4x4(rv3d->viewinv), cam.drawsize);
         CameraInstanceData marker(data);
-        marker.matrix.x_axis() = guide.right;
-        marker.matrix.y_axis() = guide.up;
-        marker.matrix.z_axis() = guide.back;
-        /* Cancel the marker batch's -radius plane offset to align with the circle's plane. */
-        marker.matrix.location() = guide.center + guide.radius * guide.back;
+        /* Keep the native triangle in the camera XY plane, perpendicular to local -Z.
+         * Translate it to the billboard rim without billboarding the triangle itself. */
+        marker.matrix.location() = guide.center +
+                                   guide.radius * (guide.up - mat.y_axis() + mat.z_axis());
         marker.depth = -guide.radius;
         append_up_marker(marker, 0.0f, 1.0f);
       }
