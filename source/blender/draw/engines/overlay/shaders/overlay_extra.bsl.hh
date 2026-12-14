@@ -26,6 +26,59 @@ struct Resources {
   [[storage(0, read)]] ExtraInstanceData (&data_buf)[];
 };
 
+/** Evaluate one endpoint of the view-dependent outline of the unit cubemap face. */
+bool cubemap_silhouette_endpoint(
+    const ViewMatrices view, float4x4 obmat, float3 segment, float3 &point)
+{
+  const bool is_persp = view.winmat[3][3] == 0.0f;
+  const float3x3 local_to_world = to_float3x3(obmat);
+  if (abs(determinant(local_to_world)) < 1e-12f) {
+    return false;
+  }
+  const float3 to_eye = is_persp ? view.viewinv[3].xyz - obmat[3].xyz : view.forward();
+  const float3 eye = inverse(local_to_world) * to_eye;
+  const float eye_dist = length(eye);
+  if (!(eye_dist > (is_persp ? 1.0f : 0.0f))) {
+    return false;
+  }
+
+  /* The tangent points satisfy dot(point, eye) = 1 for a perspective view of a unit
+   * sphere. Under parallel projection, the tangent plane through the sphere center
+   * gives a great circle instead. */
+  const float3 n = eye / eye_dist;
+  const float height = is_persp ? 1.0f / eye_dist : 0.0f;
+  const float radius = sqrt(max(1.0f - height * height, 0.0f));
+  const float3 axis = abs(n.z) < 0.9f ? float3(0.0f, 0.0f, 1.0f) : float3(0.0f, 1.0f, 0.0f);
+  const float3 u = normalize(cross(n, axis)) * radius;
+  const float3 v = cross(n, u);
+  const float3 center = n * height;
+  const float3 a = center + cos(segment.x) * u + sin(segment.x) * v;
+  const float3 b = center + cos(segment.y) * u + sin(segment.y) * v;
+
+  /* Clip this short chord against |X| <= -Z and |Y| <= -Z. A view tangent to a
+   * boundary plane can give a silhouette already covered by a hard edge. */
+  const float4 da = a.zzzz + float4(a.x, -a.x, a.y, -a.y);
+  const float4 db = b.zzzz + float4(b.x, -b.x, b.y, -b.y);
+  float first = 0.0f;
+  float last = 1.0f;
+  for (int i = 0; i < 4; i++) {
+    if ((da[i] > 0.0f && db[i] > 0.0f) || (abs(da[i]) < 1e-6f && abs(db[i]) < 1e-6f)) {
+      return false;
+    }
+    if (da[i] > 0.0f) {
+      first = max(first, da[i] / (da[i] - db[i]));
+    }
+    else if (db[i] > 0.0f) {
+      last = min(last, da[i] / (da[i] - db[i]));
+    }
+  }
+  if (first >= last) {
+    return false;
+  }
+  point = mix(a, b, segment.z == 0.0f ? first : last);
+  return true;
+}
+
 /**
  * Specialized vertex shader for many extra types.
  * The input geometry is supposed to have a vertex class specified.
@@ -91,6 +144,7 @@ void vert_main([[resource_table]] const Resources &srt,
   float lamp_spot_sine;
   float3 vpos = v_in.pos;
   float3 vofs = float3(0.0f);
+  bool visible_segment = true;
   /* Lights */
   if (flag_test(v_in.vclass, VCLASS_LIGHT_AREA_SHAPE)) {
     /* HACK: use alpha color for spots to pass the area_size. */
@@ -128,6 +182,12 @@ void vert_main([[resource_table]] const Resources &srt,
       vpos.z *= -abs(camera_dist);
     }
     vpos.xy = (camera_center + camera_corner * vpos.xy) * abs(vpos.z);
+  }
+  else if (flag_test(v_in.vclass, VCLASS_CAMERA_CUBEMAP_SILHOUETTE)) {
+    visible_segment = cubemap_silhouette_endpoint(view, obmat, v_in.pos, vpos);
+    if (!visible_segment) {
+      vpos = float3(0.0f);
+    }
   }
   else if (flag_test(v_in.vclass, VCLASS_CAMERA_DIST)) {
     vofs.xy = float2(0.0f);
@@ -256,8 +316,10 @@ void vert_main([[resource_table]] const Resources &srt,
     /* HACK: to avoid losing sub-pixel object in selections, we add a bit of randomness to the
      * wire to at least create one fragment that will pass the occlusion query. */
     /* TODO(fclem): Limit this workaround to selection. It's not very noticeable but still... */
-    out_pos.xy += uni.uniform_buf.size_viewport_inv * out_pos.w *
-                  ((vert_id % 2 == 0) ? -1.0f : 1.0f);
+    if (visible_segment) {
+      out_pos.xy += uni.uniform_buf.size_viewport_inv * out_pos.w *
+                    ((vert_id % 2 == 0) ? -1.0f : 1.0f);
+    }
   }
 
   if (clip.constants.use_clipping) [[static_branch]] {

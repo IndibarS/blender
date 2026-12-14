@@ -885,7 +885,7 @@ ShapeCache::ShapeCache()
     camera_ortho_box = make_batch(
         GPU_batch_create_ex(GPU_PRIM_LINES, vbo_from_vector(verts), nullptr, GPU_BATCH_OWNS_VBO));
   }
-  /* Single equiangular cubemap face on the unit sphere, viewed along camera-local -Z. */
+  /* Equiangular cubemap face boundary on the unit sphere, viewed along camera-local -Z. */
   {
     constexpr int segments = 24;
     const auto point = [](float u, float v) {
@@ -894,14 +894,14 @@ ShapeCache::ShapeCache()
                                     -1.0f));
     };
     Vector<Vertex> verts;
-    for (const float q : {-1.0f, -0.5f, 0.0f, 0.5f, 1.0f}) {
+    for (const float edge : {-1.0f, 1.0f}) {
       for (const int i : IndexRange(segments)) {
         const float a = -1.0f + 2.0f * float(i) / segments;
         const float b = -1.0f + 2.0f * float(i + 1) / segments;
-        verts.append({point(a, q), VCLASS_NONE});
-        verts.append({point(b, q), VCLASS_NONE});
-        verts.append({point(q, a), VCLASS_NONE});
-        verts.append({point(q, b), VCLASS_NONE});
+        verts.append({point(a, edge), VCLASS_NONE});
+        verts.append({point(b, edge), VCLASS_NONE});
+        verts.append({point(edge, a), VCLASS_NONE});
+        verts.append({point(edge, b), VCLASS_NONE});
       }
     }
     for (const float u : {-1.0f, 1.0f}) {
@@ -909,6 +909,15 @@ ShapeCache::ShapeCache()
         verts.append({float3(0.0f), VCLASS_NONE});
         verts.append({point(u, v), VCLASS_NONE});
       }
+    }
+    /* Each pair stores the angular range of a silhouette segment. The shader evaluates
+     * the segment from the current view and clips it to the face's four planes. */
+    constexpr int silhouette_segments = 128;
+    for (const int i : IndexRange(silhouette_segments)) {
+      const float a = float(2.0 * M_PI) * float(i) / silhouette_segments;
+      const float b = float(2.0 * M_PI) * float(i + 1) / silhouette_segments;
+      verts.append({{a, b, 0.0f}, VCLASS_CAMERA_CUBEMAP_SILHOUETTE});
+      verts.append({{a, b, 1.0f}, VCLASS_CAMERA_CUBEMAP_SILHOUETTE});
     }
     camera_equiangular_cubemap = make_batch(
         GPU_batch_create_ex(GPU_PRIM_LINES, vbo_from_vector(verts), nullptr, GPU_BATCH_OWNS_VBO));
