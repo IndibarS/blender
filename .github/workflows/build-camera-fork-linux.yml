@@ -1,0 +1,107 @@
+name: Build Blender camera fork (Linux x86_64)
+on:
+  push:
+    branches: [build/linux-camera-fork]
+    paths:
+      - .github/workflows/build-camera-fork-linux.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: camera-linux-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  linux-x86_64:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    env:
+      GIT_LFS_SKIP_SMUDGE: "1"
+      CMAKE_BUILD_PARALLEL_LEVEL: "4"
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Prepare Linux build prerequisites
+        run: |
+          set -euo pipefail
+          # The job uses only C/C++ and Python. Remove the runner's preinstalled Android SDK.
+          if [ -d /usr/local/lib/android/sdk ]; then sudo rm -rf /usr/local/lib/android/sdk; fi
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y \
+            git-lfs ninja-build cmake pkg-config xz-utils zstd xvfb xauth imagemagick \
+            libx11-dev libx11-xcb-dev libxext-dev libxi-dev libxfixes-dev \
+            libxrender-dev libxxf86vm-dev libxcursor-dev libxrandr-dev libxinerama-dev \
+            libxkbcommon-dev libxcb-xkb-dev libwayland-dev wayland-protocols \
+            libgl-dev libegl-dev libopengl-dev libpulse-dev libjack-jackd2-dev \
+            libdbus-1-dev libasound2-dev
+          df -h .
+      - name: Fetch pinned Blender libraries and assets
+        run: |
+          set -euo pipefail
+          git lfs install --local
+          git config submodule.lib/linux_x64.update checkout
+          git submodule update --init --depth=1 --checkout lib/linux_x64
+          git lfs pull https://projects.blender.org/blender/blender.git
+          test "$(stat -c%s release/datafiles/startup.blend)" -gt 1024
+          pinned="$(git ls-tree HEAD lib/linux_x64 | cut -f1 | awk '{print $3}')"
+          test "$(git -C lib/linux_x64 rev-parse HEAD)" = "$pinned"
+          git -C lib/linux_x64 -c lfs.concurrenttransfers=6 lfs fetch origin "$pinned"
+          git -C lib/linux_x64 lfs checkout
+          git -C lib/linux_x64 lfs ls-files | awk '$2 == "-" {print; bad=1} END {exit bad}'
+          df -h .
+      - name: Apply native fisheye up-marker patch
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          path = Path("source/blender/draw/engines/overlay/overlay_camera.hh")
+          text = path.read_text()
+          guard = "if (!is_camera_view && !show_fisheye) {"
+          assert text.count(guard) == 1
+          text = text.replace(guard, "if (!is_camera_view) {")
+          needle = "      if (show_mirror_ball) {\n        const camera::MirrorBallGuide guide(mat, float4x4(rv3d->viewinv), cam.drawsize);"
+          assert text.count(needle) == 1
+          addition = """      if (show_fisheye) {
+                  CameraInstanceData marker(data);
+                  /* Keep the native up marker in the camera XY plane above the spherical guide. */
+                  marker.matrix.location() += mat.z_axis() * cam.drawsize;
+                  marker.depth = -cam.drawsize;
+                  append_up_marker(marker, 0.0f, 1.0f);
+                }
+                else if (show_mirror_ball) {
+                  const camera::MirrorBallGuide guide(mat, float4x4(rv3d->viewinv), cam.drawsize);"""
+          # YAML removes ten spaces from the run block above.
+          path.write_text(text.replace(needle, addition))
+          PY
+          git diff --check
+      - name: Configure and compile Blender Full
+        run: |
+          set -euo pipefail
+          cmake -S . -B build -G Ninja -C build_files/cmake/config/blender_full.cmake \
+            -DCMAKE_BUILD_TYPE=Release "-DCMAKE_INSTALL_PREFIX=$PWD/install" \
+            -DNINJA_MAX_NUM_PARALLEL_COMPILE_HEAVY_JOBS=1 \
+            -DNINJA_MAX_NUM_PARALLEL_LINK_JOBS=1
+          cmake --build build --target install
+      - name: Smoke-test the executable and Cycles
+        run: |
+          set -euo pipefail
+          ./install/blender --version
+          ./install/blender --background --factory-startup --python-exit-code 1 --python-expr \
+            "import bpy; assert bpy.app.build_options.cycles; s=bpy.context.scene; s.render.engine='CYCLES'; s.cycles.samples=1; s.cycles.use_denoising=False; s.render.resolution_x=s.render.resolution_y=32; s.render.resolution_percentage=100; s.render.filepath='/tmp/camera-fork-smoke.png'; bpy.ops.render.render(write_still=True)"
+          test -s /tmp/camera-fork-smoke.png
+      - name: Package Linux build
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD > install/FORK-COMMIT.txt
+          git diff -- source/blender/draw/engines/overlay/overlay_camera.hh > install/fisheye-up-arrow.patch
+          mkdir -p dist
+          name=blender-5.4-alpha-camera-fork-linux-x86_64
+          tar --transform "s,^install,$name," -I 'zstd -T4 -5' -cf "dist/$name.tar.zst" install
+          (cd dist && sha256sum "$name.tar.zst" > "$name.tar.zst.sha256")
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: blender-camera-fork-linux-x86_64
+          path: dist/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
