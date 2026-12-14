@@ -17,6 +17,7 @@
 #include "BKE_camera.h"
 #include "BKE_camera_cylindrical_guide.hh"
 #include "BKE_camera_fisheye_guide.hh"
+#include "BKE_camera_mirrorball_guide.hh"
 #include "BKE_context.hh"
 #include "BKE_layer.hh"
 #include "BKE_lib_id.hh"
@@ -82,7 +83,14 @@ static void cubemap_size_draw_select(const bContext *C, wmGizmo *gz, int select_
     lines.append(math::transform_point(transform, b * radius));
   };
   const Camera *cam = static_cast<const CameraGuideGizmo *>(gz)->camera;
-  if (cam) {
+  if (cam && camera::MirrorBallGuide::supports(*cam)) {
+    const camera::MirrorBallGuide guide(transform, float4x4(rv3d->viewinv), radius);
+    guide.outline([&](float3 a, float3 b) {
+      lines.append(a);
+      lines.append(b);
+    });
+  }
+  else if (cam) {
     const float3 eye = camera::CylindricalGuide::local_eye(
         transform, rv3d->is_persp, float3(rv3d->viewinv[3]), float3(rv3d->viewinv[2]));
     auto append = [&](float3 a, float3 b) {
@@ -453,18 +461,20 @@ static void WIDGETGROUP_camera_refresh(const bContext *C, wmGizmoGroup *gzgroup)
   const bool is_cylindrical = ca->type == CAM_PANO &&
                               ca->panorama_type == CAM_PANORAMA_CENTRAL_CYLINDRICAL;
   const bool is_fisheye = camera::FisheyeGuide::supports(*ca);
+  const bool is_mirror_ball = camera::MirrorBallGuide::supports(*ca);
   wmGizmo *radius = cagzgroup->cubemap_radius;
   const RegionView3D *rv3d = CTX_wm_region_view3d(C);
   const bool is_camera_view = v3d->camera == ob && rv3d && rv3d->persp == RV3D_CAMOB;
   const bool has_stereo_overlay = v3d->camera == ob && (scene->r.scemode & R_MULTIVIEW) &&
                                   v3d->stereo3d_flag;
-  const bool show_radius = (is_equiangular_cubemap || is_cylindrical || is_fisheye) &&
-                           !is_camera_view && !has_stereo_overlay &&
+  const bool custom_outline = is_equiangular_cubemap || is_cylindrical || is_fisheye ||
+                              is_mirror_ball;
+  const bool show_radius = custom_outline && !is_camera_view && !has_stereo_overlay &&
                            !(v3d->flag2 & V3D_HIDE_OVERLAYS) &&
                            !(v3d->overlay.flag & V3D_OVERLAY_HIDE_OBJECT_XTRAS) &&
                            (v3d->gizmo_show_camera & V3D_GIZMO_SHOW_CAMERA_LENS);
   WM_gizmo_set_flag(radius, WM_GIZMO_HIDDEN, !show_radius);
-  if (is_equiangular_cubemap || is_cylindrical || is_fisheye) {
+  if (custom_outline) {
     /* The wire handle scales the guide without changing the projection. */
     WM_gizmo_set_flag(cagzgroup->focal_len, WM_GIZMO_HIDDEN, true);
     WM_gizmo_set_flag(cagzgroup->ortho_scale, WM_GIZMO_HIDDEN, true);

@@ -11,6 +11,7 @@
 #include "BKE_camera.h"
 #include "BKE_camera_cylindrical_guide.hh"
 #include "BKE_camera_fisheye_guide.hh"
+#include "BKE_camera_mirrorball_guide.hh"
 #include "BKE_image_gpu.hh"
 #include "BKE_tracking.hh"
 #include "BLI_math_color_c.hh"
@@ -330,6 +331,9 @@ class Cameras : Overlay {
     const bool show_fisheye = !is_camera_view && !is_stereo3d_display_extra &&
                               camera::FisheyeGuide::supports(cam);
 
+    const bool show_mirror_ball = !is_camera_view && !is_stereo3d_display_extra &&
+                                  camera::MirrorBallGuide::supports(cam);
+
     float3 scale = math::to_scale(ob->object_to_world());
     /* BKE_camera_multiview_model_matrix already accounts for scale, don't do it here. */
     if (is_selection_camera_stereo) {
@@ -416,7 +420,7 @@ class Cameras : Overlay {
         call_buffers_.equiangular_cubemap_buf.append(CameraInstanceData(face_mat, data.color_),
                                                     select_id);
       }
-      else if (show_cylindrical || show_fisheye) {
+      else if (show_cylindrical || show_fisheye || show_mirror_ball) {
         const bool interactive = ob_ref.is_active(state.object_active) && !is_select &&
                                  !(v3d->gizmo_flag & (V3D_GIZMO_HIDE | V3D_GIZMO_HIDE_CONTEXT)) &&
                                  (v3d->gizmo_show_camera & V3D_GIZMO_SHOW_CAMERA_LENS);
@@ -425,17 +429,24 @@ class Cameras : Overlay {
         if (interactive) {
           ui::theme::get_color_3fv(TH_GIZMO_PRIMARY, &guide_color.x);
         }
-        auto append = [&](const float3 &a, const float3 &b, const float4 &color) {
+        auto append_world = [&](const float3 &a, const float3 &b, const float4 &color) {
           /* Keep the unit Z segment of the shared ground glyph, collapsing its XY marker. */
           float4x4 segment = float4x4::zero();
-          segment.location() = math::transform_point(mat, a);
-          segment.z_axis() = math::transform_direction(mat, b - a);
+          segment.location() = a;
+          segment.z_axis() = b - a;
           call_buffers_.panorama_lines.append(CameraInstanceData(segment, color), select_id);
+        };
+        auto append = [&](const float3 &a, const float3 &b, const float4 &color) {
+          append_world(math::transform_point(mat, a), math::transform_point(mat, b), color);
         };
         const float3 eye = camera::CylindricalGuide::local_eye(
             mat, rv3d->is_persp, float3(rv3d->viewinv[3]), float3(rv3d->viewinv[2]));
         auto append_outline = [&](float3 a, float3 b) { append(a, b, guide_color); };
-        if (show_fisheye) {
+        if (show_mirror_ball) {
+          const camera::MirrorBallGuide guide(mat, float4x4(rv3d->viewinv), cam.drawsize);
+          guide.outline([&](float3 a, float3 b) { append_world(a, b, guide_color); });
+        }
+        else if (show_fisheye) {
           const camera::FisheyeGuide guide(cam, *scene);
           guide.outline(eye, rv3d->is_persp, append_outline);
         }
@@ -483,7 +494,18 @@ class Cameras : Overlay {
         marker.corner_x = marker.corner_y = -tria_size;
         (is_active ? call_buffers_.tria_buf : call_buffers_.tria_wire_buf).append(marker, select_id);
       };
-      if (show_cylindrical) {
+      if (show_mirror_ball) {
+        const camera::MirrorBallGuide guide(mat, float4x4(rv3d->viewinv), cam.drawsize);
+        CameraInstanceData marker(data);
+        marker.matrix.x_axis() = guide.right;
+        marker.matrix.y_axis() = guide.up;
+        marker.matrix.z_axis() = guide.back;
+        /* Cancel the marker batch's -radius plane offset to align with the circle's plane. */
+        marker.matrix.location() = guide.center + guide.radius * guide.back;
+        marker.depth = -guide.radius;
+        append_up_marker(marker, 0.0f, 1.0f);
+      }
+      else if (show_cylindrical) {
         /* Place the stock triangle on the tangent plane of the upper rim's midpoint. */
         const camera::CylindricalGuide guide(cam);
         const float angle = guide.mid_angle();
