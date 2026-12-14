@@ -445,10 +445,14 @@ class Cameras : Overlay {
           append(guide.point(guide.start, guide.bottom),
                  guide.point(guide.start, guide.top), wire_color);
         }
-        const float3 up = guide.point(guide.mid_angle(), guide.top);
-        const float3 left = guide.point(guide.mid_angle() - 0.08f, guide.top - cam.drawsize * 0.17f);
-        const float3 right = guide.point(guide.mid_angle() + 0.08f, guide.top - cam.drawsize * 0.17f);
-        const float3 tip = up - float3(0, cam.drawsize * 0.04f, 0);
+        /* Mark camera-local up above the middle of the upper rim. */
+        const float angle = guide.mid_angle();
+        const float3 base = guide.point(angle, guide.top + cam.drawsize * 0.06f);
+        const float3 half_width = float3(std::cos(angle), 0, std::sin(angle)) *
+                                  (cam.drawsize * 0.09f);
+        const float3 left = base - half_width;
+        const float3 right = base + half_width;
+        const float3 tip = base + float3(0, cam.drawsize * 0.15f, 0);
         append(left, right, wire_color);
         append(right, tip, wire_color);
         append(tip, left, wire_color);

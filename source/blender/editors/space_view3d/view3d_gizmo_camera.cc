@@ -53,7 +53,6 @@ namespace blender {
 
 struct CameraGuideGizmo : wmGizmo {
   Camera *camera;
-  int limit;
 };
 
 struct CubemapSizeDrag {
@@ -233,196 +232,11 @@ void VIEW3D_GT_cubemap_display_size(wmGizmoType *gzt)
 }
 
 
-static const char *cylindrical_limit_property(const int limit)
-{
-  constexpr const char *properties[] = {"central_cylindrical_range_u_min",
-                                         "central_cylindrical_range_u_max",
-                                         "central_cylindrical_range_v_min",
-                                         "central_cylindrical_range_v_max"};
-  return properties[limit];
-}
-
-struct CylindricalLimitGeometry {
-  float3 point, axis, side;
-  float2 property_per_pixel;
-  float pixels;
-};
-
-static bool cylindrical_limit_geometry(const bContext *C,
-                                       const CameraGuideGizmo &gizmo,
-                                       CylindricalLimitGeometry &geom)
-{
-  const RegionView3D *rv3d = CTX_wm_region_view3d(C);
-  if (!rv3d || !gizmo.camera) {
-    return false;
-  }
-  const camera::CylindricalGuide guide(*gizmo.camera);
-  const float4x4 matrix(gizmo.matrix_basis);
-  const bool longitude = gizmo.limit < 2;
-  const float outward = gizmo.limit % 2 == 0 ? -1.0f : 1.0f;
-  const float angle = longitude ? (gizmo.limit == 0 ? guide.start : guide.end) :
-                                  guide.mid_angle();
-  const float y = longitude ? (guide.bottom + guide.top) * 0.5f :
-                              (gizmo.limit == 2 ? guide.bottom : guide.top);
-  geom.point = math::transform_point(matrix, guide.point(angle, y));
-  /* Project the local derivative to get drag sensitivity in radians or height units. */
-  const float3 world_step = float3x3(matrix.view<3, 3>()) *
-                            (longitude ?
-                                 float3(std::cos(angle), 0.0f, std::sin(angle)) * guide.radius :
-                                 float3(0, guide.radius / gizmo.camera->central_cylindrical_radius, 0));
-  geom.pixels = ED_view3d_pixel_size_no_ui_scale(rv3d, geom.point);
-  if (!std::isfinite(geom.pixels) || geom.pixels <= 0.0f ||
-      math::length_squared(world_step) <= 1e-16f)
-  {
-    return false;
-  }
-  const float scale = 12.0f * geom.pixels / math::length(world_step);
-  float2 a, b;
-  const ARegion *region = CTX_wm_region(C);
-  if (ED_view3d_project_float_global(region, geom.point, a, V3D_PROJ_TEST_NOP) !=
-      V3D_PROJ_RET_OK)
-  {
-    return false;
-  }
-  const float3 step_point = geom.point + world_step * scale;
-  const bool projected = ED_view3d_project_float_global(region, step_point, b,
-                                                        V3D_PROJ_TEST_NOP) == V3D_PROJ_RET_OK;
-  const float2 step = projected ? b - a : float2(0);
-  const float length = math::length(step);
-  const bool edge_on = length < 4.0f;
-  const float2 direction = edge_on ? (longitude ? float2(1, 0) : float2(0, 1)) :
-                                    step / length;
-  geom.property_per_pixel = direction * (scale / std::max(length, 4.0f));
-  const float3 view_x = float3(rv3d->viewinv[0]);
-  const float3 view_y = float3(rv3d->viewinv[1]);
-  geom.axis = outward * (view_x * direction.x + view_y * direction.y);
-  geom.side = view_x * -direction.y + view_y * direction.x;
-  return true;
-}
-
-static void cylindrical_limit_draw_impl(const bContext *C, wmGizmo *gz, const int select_id)
-{
-  CylindricalLimitGeometry g;
-  if (!cylindrical_limit_geometry(C, *static_cast<const CameraGuideGizmo *>(gz), g)) {
-    return;
-  }
-  const bool picking = select_id >= 0;
-  if (picking) {
-    GPU_select_load_id(select_id);
-  }
-  const uint pos = GPU_vertformat_attr_add(
-      immVertexFormat(), "pos", gpu::VertAttrType::SFLOAT_32_32_32);
-  immBindBuiltinProgram(GPU_SHADER_3D_UNIFORM_COLOR);
-  const float *color = (gz->state & WM_GIZMO_STATE_HIGHLIGHT) ? gz->color_hi : gz->color;
-  immUniformColor4f(color[0], color[1], color[2], 1.0f);
-  const float3 base = g.point + 8.0f * g.pixels * g.axis;
-  const float3 tip = g.point + (picking ? 24.0f : 20.0f) * g.pixels * g.axis;
-  const float3 wing = (picking ? 8.0f : 5.0f) * g.pixels * g.side;
-  immBegin(GPU_PRIM_TRIS, 3);
-  immVertex3fv(pos, base - wing);
-  immVertex3fv(pos, base + wing);
-  immVertex3fv(pos, tip);
-  immEnd();
-  immUnbindProgram();
-}
-
-static void cylindrical_limit_draw(const bContext *C, wmGizmo *gz)
-{
-  cylindrical_limit_draw_impl(C, gz, -1);
-}
-
-static void cylindrical_limit_draw_select(const bContext *C, wmGizmo *gz, int select_id)
-{
-  cylindrical_limit_draw_impl(C, gz, select_id);
-}
-
-struct CylindricalDrag {
-  float2 start_mouse, property_per_pixel;
-  float initial;
-};
-
-static wmOperatorStatus cylindrical_limit_invoke(bContext *C, wmGizmo *gz, const wmEvent *event)
-{
-  CylindricalLimitGeometry g;
-  wmGizmoProperty *prop = WM_gizmo_target_property_find(gz, "limit");
-  if (!WM_gizmo_target_property_is_valid(prop) ||
-      !cylindrical_limit_geometry(C, *static_cast<const CameraGuideGizmo *>(gz), g))
-  {
-    return OPERATOR_CANCELLED;
-  }
-  auto *drag = MEM_new<CylindricalDrag>(
-      __func__,
-      CylindricalDrag{float2(float(event->mval[0]), float(event->mval[1])),
-                      g.property_per_pixel,
-                      WM_gizmo_target_property_float_get(gz, prop)});
-  gz->interaction_data = drag;
-  return OPERATOR_RUNNING_MODAL;
-}
-
-static wmOperatorStatus cylindrical_limit_modal(
-    bContext *C, wmGizmo *gz, const wmEvent *event, eWM_GizmoFlagTweak flags)
-{
-  if (event->type == MOUSEMOVE && gz->interaction_data) {
-    const auto &widget = *static_cast<const CameraGuideGizmo *>(gz);
-    const auto &drag = *static_cast<const CylindricalDrag *>(gz->interaction_data);
-    const float2 mouse(float(event->mval[0]), float(event->mval[1]));
-    const float precision = (flags & WM_GIZMO_TWEAK_PRECISE) ? 0.1f : 1.0f;
-    float value = drag.initial + precision * math::dot(mouse - drag.start_mouse,
-                                                         drag.property_per_pixel);
-    const Camera &cam = *widget.camera;
-    constexpr float tau = float(2.0 * M_PI);
-    constexpr float min_span = 1e-4f;
-    switch (widget.limit) {
-      case 0:
-        value = std::clamp(value, cam.central_cylindrical_range_u_max - tau,
-                           cam.central_cylindrical_range_u_max - min_span);
-        break;
-      case 1:
-        value = std::clamp(value, cam.central_cylindrical_range_u_min + min_span,
-                           cam.central_cylindrical_range_u_min + tau);
-        break;
-      case 2:
-        value = std::min(value, cam.central_cylindrical_range_v_max -
-                                    min_span * cam.central_cylindrical_radius);
-        break;
-      case 3:
-        value = std::max(value, cam.central_cylindrical_range_v_min +
-                                    min_span * cam.central_cylindrical_radius);
-        break;
-    }
-    WM_gizmo_target_property_float_set(C, gz, WM_gizmo_target_property_find(gz, "limit"), value);
-    ED_region_tag_redraw_editor_overlays(CTX_wm_region(C));
-  }
-  return OPERATOR_RUNNING_MODAL;
-}
-
-static void cylindrical_limit_exit(bContext *C, wmGizmo *gz, bool cancel)
-{
-  if (cancel && gz->interaction_data) {
-    const auto &drag = *static_cast<const CylindricalDrag *>(gz->interaction_data);
-    WM_gizmo_target_property_float_set(
-        C, gz, WM_gizmo_target_property_find(gz, "limit"), drag.initial);
-  }
-}
-
-void VIEW3D_GT_cylindrical_limit(wmGizmoType *gzt)
-{
-  gzt->idname = "VIEW3D_GT_cylindrical_limit";
-  gzt->struct_size = sizeof(CameraGuideGizmo);
-  gzt->draw = cylindrical_limit_draw;
-  gzt->draw_select = cylindrical_limit_draw_select;
-  gzt->invoke = cylindrical_limit_invoke;
-  gzt->modal = cylindrical_limit_modal;
-  gzt->exit = cylindrical_limit_exit;
-  WM_gizmotype_target_property_def(gzt, "limit", PROP_FLOAT, 1);
-}
-
 struct CameraWidgetGroup {
   wmGizmo *dop_dist;
   wmGizmo *focal_len;
   wmGizmo *ortho_scale;
   wmGizmo *cubemap_radius;
-  wmGizmo *cylindrical_limits[4];
 };
 
 static bool WIDGETGROUP_camera_poll(const bContext *C, wmGizmoGroupType * /*gzgt*/)
@@ -511,15 +325,6 @@ static void WIDGETGROUP_camera_setup(const bContext *C, wmGizmoGroup *gzgroup)
         "VIEW3D_GT_cubemap_display_size", gzgroup, nullptr);
     WM_gizmo_set_flag(gz, WM_GIZMO_DRAW_MODAL | WM_GIZMO_DRAW_NO_SCALE, true);
     WM_gizmo_set_flag(gz, WM_GIZMO_HIDDEN, true);
-  }
-
-  for (const int i : IndexRange(4)) {
-    wmGizmo *gz = cagzgroup->cylindrical_limits[i] = WM_gizmo_new(
-        "VIEW3D_GT_cylindrical_limit", gzgroup, nullptr);
-    static_cast<CameraGuideGizmo *>(gz)->limit = i;
-    WM_gizmo_set_flag(gz, WM_GIZMO_DRAW_MODAL | WM_GIZMO_DRAW_NO_SCALE | WM_GIZMO_HIDDEN, true);
-    ui::theme::get_color_3fv(TH_GIZMO_PRIMARY, gz->color);
-    ui::theme::get_color_3fv(TH_GIZMO_HI, gz->color_hi);
   }
 
   /* All gizmos must perform undo. */
@@ -646,17 +451,6 @@ static void WIDGETGROUP_camera_refresh(const bContext *C, wmGizmoGroup *gzgroup)
                            !(v3d->overlay.flag & V3D_OVERLAY_HIDE_OBJECT_XTRAS) &&
                            (v3d->gizmo_show_camera & V3D_GIZMO_SHOW_CAMERA_LENS);
   WM_gizmo_set_flag(radius, WM_GIZMO_HIDDEN, !show_radius);
-  for (const int i : IndexRange(4)) {
-    wmGizmo *gz = cagzgroup->cylindrical_limits[i];
-    const bool visible = show_radius && is_cylindrical;
-    WM_gizmo_set_flag(gz, WM_GIZMO_HIDDEN, !visible);
-    if (visible && !is_modal) {
-      static_cast<CameraGuideGizmo *>(gz)->camera = ca;
-      copy_m4_m4(gz->matrix_basis, ob_mat.ptr());
-      normalize_m4(gz->matrix_basis);
-      WM_gizmo_target_property_def_rna(gz, "limit", &camera_ptr, cylindrical_limit_property(i), -1);
-    }
-  }
   if (is_equiangular_cubemap || is_cylindrical) {
     /* The wire handle scales the guide without changing the projection. */
     WM_gizmo_set_flag(cagzgroup->focal_len, WM_GIZMO_HIDDEN, true);
