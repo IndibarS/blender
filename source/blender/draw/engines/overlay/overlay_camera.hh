@@ -445,10 +445,6 @@ class Cameras : Overlay {
           append(guide.point(guide.start, guide.bottom),
                  guide.point(guide.start, guide.top), wire_color);
         }
-        else {
-          append(float3(0), guide.point(guide.start, 0.5f * (guide.bottom + guide.top)), wire_color);
-          append(float3(0), guide.point(guide.end, 0.5f * (guide.bottom + guide.top)), wire_color);
-        }
         const float3 up = guide.point(guide.mid_angle(), guide.top);
         const float3 left = guide.point(guide.mid_angle() - 0.08f, guide.top - cam.drawsize * 0.17f);
         const float3 right = guide.point(guide.mid_angle() + 0.08f, guide.top - cam.drawsize * 0.17f);
