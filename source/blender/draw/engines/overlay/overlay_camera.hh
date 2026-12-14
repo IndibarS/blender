@@ -434,6 +434,13 @@ class Cameras : Overlay {
         guide.outline(eye, rv3d->is_persp, [&](float3 a, float3 b) {
           append(a, b, guide_color);
         });
+        /* At a full wrap the two meridians coincide, so draw each seam corner only once. */
+        for (const float height : {guide.bottom, guide.top}) {
+          append(float3(0), guide.point(guide.start, height), wire_color);
+          if (!guide.full()) {
+            append(float3(0), guide.point(guide.end, height), wire_color);
+          }
+        }
         if (guide.full()) {
           append(guide.point(guide.start, guide.bottom),
                  guide.point(guide.start, guide.top), wire_color);
